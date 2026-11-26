@@ -1,0 +1,10 @@
+data/
+.venv/
+__pycache__/
+phase1/score/target/
+fastmove/target/
+segjoin/target/
+.nextflow/
+.nextflow.log*
+work/
+.DS_Store

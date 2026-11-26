@@ -1,0 +1,94 @@
+# weefams: HPC runs on Slurm with Singularity
+
+One directory per run of `nextflow/weefams.nf` (method: `docs/weefams.md`). Every path is relative, for this layout:
+
+```
+<base>/weefams/                               the repository (only nextflow/ is used: the code is in the image)
+<base>/weefams_runs/weefams/                  a copy of this directory
+    site.config  common.sh                    shared by every run
+    weefams_0.3_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
+    weefams_0.3.sif                  built by 00-container
+    inputs/test-1m/                           sub1m.one.faa and cl/c30_cluster.tsv from the laptop's data/scale/
+    <run>/run.sh                              results/, work/ and the head job's log land here
+```
+
+Submit each run from its own directory (`run.sh` checks this):
+
+```bash
+cd weefams/00-container && sbatch run.sh   # first: the .sif from the Docker archive, and its smoke test
+cd weefams/test-1m && sbatch run.sh        # then: the laptop test on Slurm (about 30 tasks, under an hour)
+# then the ladder as a 10% trial, on the full inputs with a tenth of the proteins:
+cd weefams/ladder && PROTEINS=/path/to/proteins.fa.gz CLUSTERS=/path/to/clusters_30.tsv SAMPLE=0.1 FRAC=0.02 sbatch run.sh
+# then the ladder at full scale, in a directory of its own so the trial's rungs aren't resumed:
+mkdir weefams/ladder-full && cp weefams/ladder/run.sh weefams/ladder-full/
+cd weefams/ladder-full && PROTEINS=/path/to/proteins.fa.gz CLUSTERS=/path/to/clusters_30.tsv sbatch run.sh
+```
+
+`sample10/` and `full/` still run one search of a given `PROFILES` file, as before the ladder.
+
+A resubmission resumes (`-resume`). Results:
+- `results/wcollect/weefams.hmm`: the library (HMMs with GA lines);
+- `results/wcollect/weefams.tsv`: every candidate tested;
+- `results/wcollect/weefams.chain.npz`: members, core coordinates and windows, for chaining (docs/weefams.md §3.9);
+- `results/chain/weefams.chaintree.npz`: the chaining merge tree, cut anywhere later;
+- `results/chain/weefams.chains.tsv`: the chains at merge score ≥ 0.9 (`--chain_stop`).
+
+## test-1m
+
+The initial profiles are built from the 30% clusters of ≥ 25 members (691), and searched against the first 1 M MGnify90 representatives, with the exact vertical tree (`--frac 1`). The laptop (image 0.3, kfpfam's r999 search) gave 691 initial profiles (median 336 columns), 6,955 candidates tested, 6,162 weefams, median self-recall 0.90, median cut 30.6 bits, and 139,376 proteins covered (`results/exclude/exclude.npz`). x86 HMMER can differ from arm64 in the last digits of scores, so expect counts within about 1%.
+
+**Check the kernel** in the same run: `filter` in `work/*/*/search_*.json` is the filter's last line, and starts with `avx512` on a node that has VBMI (`avx2` elsewhere, never `sse4.1` on Codon).
+
+With 2 profile chunks a chunk is 3 tiles, so SEARCH's join uses 3 threads of 16 here; at full scale a chunk is some 75.
+
+## ladder
+
+Weefams in rungs (`ladder/run.sh`; plan: `docs/weefams-hpc-plan.md`). Each rung:
+1. builds its initial profiles from the clusters with at least its minimum members not yet covered (`LADDER`, default
+   `50 25 10 5`), up to 500 members each (lowest name hash), with FAMSA and `hmmbuild --fast`, as the 1 M test's;
+2. searches them against the proteins not yet covered: kfpfam's filter in its r999 mode (a T per profile from θ 6.4,
+   bar 17, gate 16.5, hand-off 23.25), then HMMER at E ≤ 10⁻³ over those proteins;
+3. builds weefams (named `wee_m<min>_<node>`), and marks as covered the proteins whose residues its occurrences cover
+   by `COVER` (0.5) or more. Every later rung leaves those out, as proteins searched and as cluster members.
+
+- **Inputs:** `PROTEINS` as `full`'s (any number: all 5.7 × 10⁹ MGnify proteins, or the MGnify90 representatives), and
+  `CLUSTERS`, two columns (representative, member) with a cluster's rows together, as MMseqs2's `createtsv` writes them,
+  members named as in `PROTEINS`. Members missing from `PROTEINS` aren't used.
+- **Outputs** per rung, in `rung_m<min>/`: `results/wcollect/weefams.hmm` (the rung's weefams), `results/initial/`
+  (`initial.hmm`, `pclusters.tsv`: each cluster's members, those left and those used), `results/exclude/exclude.npz`
+  (every rung's covered proteins so far, a bitmap over MGYP numbers), `trace.tsv`, `report.html`.
+- **Resuming:** a rung with `exclude.npz` is skipped; an unfinished one resumes. Rungs run one after another in one head
+  job, so the head job's time limit (30 days) must cover all of them.
+- **Cost:** each rung reads the proteins twice (sharding, and coverage) and the cluster table once (PCLUSTERS, one task).
+  The search is the bulk, as before; later rungs search fewer proteins with more, smaller profiles.
+- **Laptop test** (1 M representatives, `25` then `10`): see `docs/progress.md`.
+
+## sample10
+
+The full run's inputs with 10% of the proteins, kept by a hash of the name (`--sample 0.1`, the same proteins whatever the order or sharding). It costs about a tenth of `full`, and checks resources, storage and output sizes before committing to the full run.
+- **Vertical tree:** `--frac 0.02` keeps its protein sample at about 2 M, the same as `full` (0.002 of 10⁹).
+- **Cut:** still set for 10⁹ targets, so its weefams are comparable with `full`'s. There will be fewer of them, from fewer members per window.
+- **What to read before `full`:**
+  - SEARCH's `occurrences` in `work/*/*/search_*.json`. Their sum is about a tenth of `full`'s occurrence storage.
+  - Peak memory and time per task, in `trace.tsv` and `report.html` (written in the run directory), above all SEARCH, VTREE, WCOLLECT and CHAIN.
+  - The number of weefams. `full` should have somewhat more, from more members per window.
+
+## full
+
+- **Inputs:**
+  - `PROTEINS`: one FASTA, plain or gzip, any line wrapping. Protein ids are int64, so all of MGnify's proteins fit.
+  - `PROFILES`: the initial profiles, one HMM file.
+- **Sizes:** the defaults are for about 10⁹ proteins and 10⁵ profiles; `run.sh` lists them with their reasons. Set `PER`, `CHUNKS`, `BATCHES` and `FRAC` to change them.
+- **Compute:**
+  - about 1.7 × 10³ CPU-h in all (laptop CPU-h, scaled from measurements; x86 isn't timed), 98% of it in SEARCH: about 2,000 tasks of about 0.8 CPU-h, each on 16 CPUs and 32 GB;
+  - VTREE is one 128 GB task;
+  - SHARD_PROTEINS is a single pass of a few hours, and writes an uncompressed copy of the proteins.
+- **Storage, still unmeasured:** SEARCH keeps every occurrence (20 bytes each: int32 window and residues, int64 protein) in `work/`. Occurrences per protein grow with the number of overlapping profiles: the 1 M test had 4.1 per protein with 691 profiles.
+  - At 10⁹ proteins, that means anywhere from about 0.1 TB to several TB.
+  - Check after the first SEARCH tasks finish: `occurrences` in `work/*/*/search_*.json`, times the number of SEARCH tasks.
+  - Stop the run (`scancel` the head job) if that sum won't fit; it resumes where it stopped.
+- **Vertical tree:** it is built from proteins with hash < `FRAC` (2 × 10⁻³, about 2 M proteins).
+  - Jaccard estimates depend on the sampled proteins per window, not on the fraction.
+  - The 1 M test is exact, so this is twice its sample.
+  - It is the one setting not tested at scale. The 1 M test shows what sampling costs (`docs/phase4.md`, "vertical tree in segjoin": ARI .78–.97 at 5% of 1 M).
+- **Member samples:** each window's sample is drawn below a hash threshold set from the same protein sample. It is the exact bottom-600 when the sample holds ≥ 600 proteins, and about 1,200 expected members otherwise. Each build batch reads only its own members.

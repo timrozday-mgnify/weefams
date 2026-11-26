@@ -1,0 +1,10 @@
+[project]
+name = "weefams"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.4",
+    "pyfamsa>=0.7.0",
+    "pyhmmer>=0.12.3",
+    "pytrimal>=0.8.5",
+]

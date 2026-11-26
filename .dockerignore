@@ -1,0 +1,8 @@
+# build context: only the pipeline code (data/ alone is several GB)
+*
+!container/requirements.txt
+!phase4/*.py
+!segjoin/Cargo.toml
+!segjoin/Cargo.lock
+!segjoin/src/
+!segjoin/segjoin.py

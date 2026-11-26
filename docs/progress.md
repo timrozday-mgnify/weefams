@@ -1,0 +1,91 @@
+# Progress log
+
+What was built and measured, newest last. The method is [weefams.md](weefams.md); the HPC plan is
+[weefams-hpc-plan.md](weefams-hpc-plan.md). Work before 2026-11-26 was done in a private exploration repository, whose
+notes (`phase4.md`) the method cites by section; this log keeps its results.
+
+## The segment tree (2026-11-11)
+
+- **One merge type.** Initial profiles are cut into windows, and windows are merged by the Jaccard of the proteins they
+  cover on overlapping residues (`phase4/segtree.py`). Homology comes free: 80–82% of windows join the same family from
+  other profiles. Sampling for pool caps must be random, not the top hits (junction AUC .44 against .73).
+- **No all-vs-all.** Occurrences come from each profile's hits; similarities from an inverted index (protein → windows)
+  over a coordinated hash sample of proteins (a 4.8% sample: 20× less work, ρ .97 to exact).
+- **`segjoin/` (Rust):** a sampled, bucketed inverted-index join and exact sparse average linkage (nearest-neighbour
+  chain); trees identical at 1–92 buckets. Its vertical mode (`sj_tree_vertical`: other profile, overlapping residues)
+  reproduces the dense vertical tree exactly on 10,051 windows (ARI 1.000, 0.3 s, 0.6 GB); protein sampling degrades it
+  (ARI .71–.97), so it runs exact on a protein sample.
+- **Cost:** on the first 1 M MGnify90 representatives, MMseqs2 30% clusters gave 691 with ≥ 25 members (`phase4/costs.py`).
+  At full scale the search dominates the join and tree by 10⁴–10⁵×; kfpfam's prefilter is the lever
+  (`phase4/prefilter.py`: .993 of hits at E ≤ 10⁻³, 13× cheaper per pair than `hmmsearch`'s scan on full proteins).
+- **Pseudo-merges:** a merge's members are the union of its children's hits; it recovered a median .998 of a rebuilt
+  model's hits, and safety is predicted by the children's hit overlap (AUC .83), not by seed size (.56).
+- **Pipeline:** `phase4/segpipe.py`, then file-in, file-out stages (`phase4/stages.py`) under Nextflow (`nextflow/`), with
+  identical trees sharded or not; a container (`container/`) for Apptainer or Singularity.
+- **Vertical, then horizontal:** a homology-only tree never merges a profile's two domains; horizontal trees at its cuts
+  give domain nodes, cheaply updated (about 63 edge updates per vertical merge). Boundary detection along a profile's
+  window chain is open.
+
+## Weefams (2026-11-11 to 2026-11-12)
+
+- **Fixed-length merges.** A profile from a vertical node's members, trimmed to its most informative contiguous columns,
+  recalls as many held-out members as the growing hull (`explore/fixedlen.py`). Named **weefams**.
+- **Short proteins and families** (`explore/shortfams.py`): a short profile is one window of its own length; a hit
+  occurs if it spans 70% of the window or of the protein (≥ 20 residues). Weefams of short Pfam families recall
+  .65–.81 at a 10⁹-protein cut, through their conserved context.
+- **Cut and decoys** (`explore/weecost.py`): reversed decoys never moved a cut off HMMER's calibration, so a pooled
+  decoy audit replaces per-weefam decoys. About 9–11 weefams per initial profile, 0.04–0.07 CPU-s each.
+- **Width, adopted 40–100 columns** (`explore/readtest.py`): with 25 residues of context, the best segment of
+  (information − 0.59 bits), `hmmbuild` at 1.1 bits per column and a length-free cut (E 0.01 over 10⁹), reads found are
+  .560 / .801 / .928 at 33 / 50 / 83 aa, against .534 / .767 / .892 for fixed 50 columns.
+- **Production workflow** (`nextflow/weefams.nf`; stages `vtree`, `wextract`, `wbuild`, `wcollect`): 1 M proteins × 691
+  profiles gave 6,196 weefams (median self-recall .91 / .84, cut 30.6 bits) in 190 s. Local and Nextflow outputs are
+  identical.
+- **Why HMMs** (`explore/kmertest.py`): reads at matched decoy rates: HMMER .845–.895, kfpfam's filter alone .700–.854,
+  exact member 5-/6-mers .23–.52.
+- **Chaining** (`explore/chain.py`, `phase4/chaining.py`, CHAIN): neighbouring weefams merged by co-occurrence at a
+  constant offset; 2,226 chains from 6,196 weefams at 0.9, with .78–.80 of merges within one Pfam domain. Homology links
+  between weefams (HMM search of member cores) found at most 12% of the oracle's links; deferred to full scale.
+- **HPC preparation:** `hpc/weefams/` (00-container, test-1m, sample10, full), protein subsampling by name hash.
+
+## kfpfam's filter updated (2026-11-23)
+
+- `explore/prefilter2.py`, `explore/readfilter.py`: seed `10110001`, T 7, bar 22, gate 18, band 15 at any diagonal,
+  hand-off 30 + log2(Z / 10⁶): .9987 of hits at Z 10⁹, for 0.53–0.69× the CPU. Fixed: the search used Z = 10⁶ whatever the
+  number of proteins. 1 M run: 6,206 weefams. As a read library behind the filter: 0.026% of HMMER's calls lost, 2.8 CPU-s
+  against `hmmsearch`'s 116.
+
+## kfpfam's role, and the HPC plan (2026-11-26)
+
+- **The build's search** (691 initial profiles × 100,000 MGnify90 representatives, E ≤ 10⁻³ at Z 10⁹; `hmmsearch` 182
+  CPU-s, 63,923 hits): the 2026-11-23 settings 79.1 CPU-s for 99.82%; kfpfam top 152.5 for 99.98%; top's method at each
+  profile's own cut 111.8 for 99.97%. HMMER on the true hits is most of the cost.
+- **Chopping proteins** into 50-residue pieces (step 25) for the search keeps only 73% of hits and 72% of profile pairs
+  sharing a protein (the merge evidence); 100-residue pieces 95% for more CPU. Proteins are searched whole.
+- **Where kfpfam helps:** short models against short sequences. With Pfam models of 40–100 columns as weefam stand-ins:
+  14× `hmmsearch` on 309,149 read ORFs, 2.6× on whole proteins (1.15× for models over 200 columns), and on 50-residue
+  pieces exactly `hmmsearch`'s hits for about 7× less. So: reads, the decoy audit, links between weefams, and any
+  recruiting against chopped proteins.
+
+## r999, initial profiles from clusters, the ladder, int64 protein ids (2026-11-26)
+
+- **Search: kfpfam's r999 mode** (`segpipe.kfpfam_index`): a T per profile from θ 6.4 (at 30 bits, the seed table's cap,
+  below every profile's cut at Z ≥ 10⁶), bar 17, gate 16.5, hand-off 23.25: 99.94% of `hmmsearch`'s hits for 107.5 CPU-s
+  on the test above.
+- **Initial profiles in the workflow** (`weefams.nf --clusters --min_members`; stages `profile-clusters`,
+  `profile-extract`, `profile-build`): clusters with enough members left, ≤ 500 members by name hash, FAMSA and
+  `hmmbuild --fast`. On the 1 M sample's 30% clusters at ≥ 25: the same 691 clusters as `costs.py build`.
+- **The ladder** (`hpc/weefams/ladder/run.sh`, default `50 25 10 5`): proteins covered by half or more of their residues
+  (`covered`, `exclude`: a compressed bitmap over MGYP numbers) are left out of later rungs. Laptop, 1 M representatives:
+
+  | rung | proteins searched | initial profiles | weefams (tested) | median self-recall | newly covered |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | ≥ 25 | 1,000,000 | 691 | 6,162 (6,955) | 0.90 | 139,376 |
+  | ≥ 10 | 860,624 | 1,068 | 8,305 (11,398) | 0.85 | 77,182 |
+
+- **Protein ids are int64** in occurrence files (`.npz`, 20 bytes an occurrence), members and chaining data, so every
+  MGnify protein (5.7 × 10⁹) can be searched; segjoin (u32 ids) gets the tree's protein sample renumbered when an id
+  reaches 2³² (the same tree, checked).
+- **Image 0.3** (Rust 1.91 for kfpfam's AVX-512 code). End to end in the image on a 2% sample. Fixed: the exclusion count
+  expanded the bitmap eightfold (10 GB); now about 2.6 GB at most.
+- **Moved** to this repository from the private exploration repository (its commits `bed2695`, `ce06dd7`).

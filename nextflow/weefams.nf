@@ -1,0 +1,187 @@
+// Weefams (docs/weefams.md): one search of the initial profiles, then the vertical tree and the
+// weefam builds (40-100 columns) with their cuts and self-recall tests.
+// nextflow run nextflow/weefams.nf --frac 1 [--proteins P.faa --profiles initial.hmm --shards S | --per N, --chunks C --batches B]
+// --frac: the protein sample of the vertical tree (1 = exact; at 10^9 proteins about 2e-3, hpc/weefams/)
+// --sample: keep this fraction of the input proteins (hash of the name), for a trial run
+// --clusters T --min_members m: the initial profiles are built here (the 1 M test's recipe) from the clusters with
+//   >= m members left, instead of --profiles; T has two columns, representative and member, a cluster's rows together
+// --exclude X: leave out the proteins set in X, the bitmap an earlier rung wrote (hpc/weefams/ladder); --prefix: names
+// outputs: weefams.hmm, weefams.tsv, weefams.chain.npz (WCOLLECT); weefams.chaintree.npz, weefams.chains.tsv (CHAIN);
+//   initial.hmm and pclusters.tsv (with --clusters); exclude.npz, this rung's covered proteins added (EXCLUDE)
+
+include { SHARD_PROTEINS; SPLIT_PROFILES; PREP_CHUNK; SEARCH } from './round.nf'
+
+def stage(cpus, String args) { "STAGE_CPUS=${cpus} SEG_FRAC=${params.frac} ${params.python} ${params.stages} ${args}" }
+
+process PCLUSTERS {
+    label 'process_long'
+    input:
+    path clusters
+    path exclude
+    output:
+    path "pclusters.tsv", emit: tsv
+    path "pmembers.npy", emit: members
+    script:
+    def skip = exclude.name == 'NO_FILE' ? '' : "--exclude ${exclude}"
+    "${stage(task.cpus, "profile-clusters --clusters ${clusters} --min-members ${params.min_members} --max-members ${params.max_members} ${skip} --out .")}"
+}
+
+process PEXTRACT {
+    tag "s${shard}"
+    label 'process_single'
+    input:
+    tuple val(shard), path(faa)
+    path proteins_json
+    path members
+    output:
+    path "pmem_${shard}_*.pkl", emit: members
+    script:
+    "${stage(task.cpus, "profile-extract --shard ${shard} --of ${params.batches} --dir .")}"
+}
+
+process PBUILD {
+    tag "b${batch}"
+    label 'process_medium'
+    input:
+    tuple val(batch), path(members)
+    path clusters
+    output:
+    path "profiles_b${batch}.hmm", emit: hmm
+    script:
+    "${stage(task.cpus, "profile-build --batch ${batch} --min-members ${params.min_members} --prefix ip_ --dir .")}"
+}
+
+process COVERED {
+    tag "s${shard}"
+    label 'process_single'
+    input:
+    tuple val(shard), path(faa), path(occ)
+    path proteins_json
+    output:
+    path "covered_${shard}.npy", emit: ids
+    script:
+    "${stage(task.cpus, "covered --shard ${shard} --cover ${params.cover} --dir .")}"
+}
+
+process EXCLUDE {
+    label 'process_single'
+    input:
+    path covered
+    path prev
+    output:
+    path "exclude.npz"
+    script:
+    def p = prev.name == 'NO_FILE' ? '' : "--prev ${prev}"
+    "${stage(task.cpus, "exclude --covered ${covered} ${p} --out .")}"
+}
+
+process VTREE {
+    label 'process_high_memory'
+    input:
+    path occ
+    path profiles_json
+    output:
+    path "vtree.pkl", emit: tree
+    path "wnodes.npy", emit: nodes
+    path "wsample.npz", emit: sample
+    script:
+    "${stage(task.cpus, "vtree --dir . --hcut ${params.hcut}")}"
+}
+
+process WEXTRACT {
+    tag "s${shard}"
+    label 'process_single'
+    input:
+    tuple val(shard), path(faa), path(occ)
+    path proteins_json
+    path sample
+    output:
+    path "wmembers_${shard}_*.pkl", emit: members
+    script:
+    "${stage(task.cpus, "wextract --shard ${shard} --of ${params.batches} --dir .")}"
+}
+
+process WBUILD {
+    tag "b${batch}"
+    label 'process_medium'
+    input:
+    tuple val(batch), path(members)
+    path tree
+    path nodes
+    path sample
+    output:
+    path "weefams_${batch}.hmm", emit: hmm
+    path "weefams_${batch}.tsv", emit: tsv
+    path "weefams_${batch}.chain.npz", emit: chain
+    script:
+    "${stage(task.cpus, "wbuild --batch ${batch} --of ${params.batches} --dir . --z ${params.wee_z} --prefix ${params.prefix}")}"
+}
+
+process WCOLLECT {
+    label 'process_single'
+    input:
+    path hmm
+    path tsv
+    path chain
+    output:
+    path "weefams.hmm", emit: hmm
+    path "weefams.tsv", emit: tsv
+    path "weefams.chain.npz", emit: chain  // members, core coordinates and windows, for chaining
+    script:
+    "${stage(task.cpus, "wcollect --dir .")}"
+}
+
+// post-processing: neighbouring weefams chained by co-occurrence (phase4/chaining.py)
+process CHAIN {
+    label 'process_high_memory'
+    input:
+    path chain
+    output:
+    path "weefams.chaintree.npz", emit: tree
+    path "weefams.chains.tsv", emit: chains
+    script:
+    "${params.python} ${params.stages.replace('stages.py', 'chaining.py')} --dir . --stop ${params.chain_stop}"
+}
+
+workflow {
+    none = file("${projectDir}/assets/NO_FILE")
+    exclude = params.exclude ? file(params.exclude, checkIfExists: true) : none
+    SHARD_PROTEINS(file(params.proteins, checkIfExists: true), exclude)
+    ch_shards = SHARD_PROTEINS.out.faa.flatten()
+        .map { f -> [ (f.name =~ /shard_(\d+)/)[0][1] as int, f ] }
+    pj = SHARD_PROTEINS.out.json.first()
+
+    if (params.clusters) {
+        // initial profiles from the clusters with >= min_members members left, built from this rung's proteins
+        PCLUSTERS(file(params.clusters, checkIfExists: true), exclude)
+        PEXTRACT(ch_shards, pj, PCLUSTERS.out.members.first())
+        per_pbatch = PEXTRACT.out.members.flatten()
+            .map { f -> [ (f.name =~ /pmem_\d+_(\d+)\.pkl/)[0][1] as int, f ] }
+            .groupTuple()
+        PBUILD(per_pbatch, PCLUSTERS.out.tsv.first())
+        initial = PBUILD.out.hmm.collectFile(name: 'initial.hmm', storeDir: "${params.outdir}/initial", sort: { f -> f.name })
+        PCLUSTERS.out.tsv.collectFile(name: 'pclusters.tsv', storeDir: "${params.outdir}/initial")
+    } else {
+        initial = channel.fromPath(params.profiles, checkIfExists: true)
+    }
+    SPLIT_PROFILES(0, initial.collect(), none)
+    PREP_CHUNK(SPLIT_PROFILES.out.chunks.flatten())
+    profiles_json = SPLIT_PROFILES.out.json.first()
+    SEARCH(ch_shards.combine(PREP_CHUNK.out.index), pj, profiles_json, 0)
+
+    VTREE(SEARCH.out.occs.collect(), profiles_json)  // the protein sample (hash < frac)
+    sample = VTREE.out.sample.first()
+    WEXTRACT(ch_shards.join(SEARCH.out.occ.groupTuple()), pj, sample)
+    // every batch's files from every shard: WBUILD b reads only wmembers_*_b
+    per_batch = WEXTRACT.out.members.flatten()
+        .map { f -> [ (f.name =~ /wmembers_\d+_(\d+)\.pkl/)[0][1] as int, f ] }
+        .groupTuple()  // waits for every WEXTRACT
+    WBUILD(per_batch, VTREE.out.tree.first(), VTREE.out.nodes.first(), sample)
+    WCOLLECT(WBUILD.out.hmm.collect(), WBUILD.out.tsv.collect(), WBUILD.out.chain.collect())
+    CHAIN(WCOLLECT.out.chain)
+    WCOLLECT.out.tsv.view { t -> "weefams: ${t}" }
+
+    // the next rung leaves out this rung's covered proteins too
+    COVERED(ch_shards.join(SEARCH.out.occ.groupTuple()), pj)
+    EXCLUDE(COVERED.out.ids.collect(), exclude)
+}
