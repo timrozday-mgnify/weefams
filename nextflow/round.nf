@@ -17,7 +17,11 @@ process SHARD_PROTEINS {
     def split = params.per ? "--per ${params.per}" : "--shards ${params.shards}"
     def sample = params.sample ? "--sample ${params.sample}" : ""
     def skip = exclude.name == 'NO_FILE' ? '' : "--exclude ${exclude}"
-    "${params.python} ${params.stages} shard-proteins --proteins ${proteins} ${split} ${sample} ${skip} --out ."
+    // several files (a glob): streamed in name order, which needs --per (--shards counts in a second pass)
+    def many = proteins instanceof List && proteins.size() > 1
+    if (many && !params.per) error "several protein files need --per"
+    def src = many ? "<(zcat -f ${proteins.join(' ')})" : "${proteins}"
+    "${params.python} ${params.stages} shard-proteins --proteins ${src} ${split} ${sample} ${skip} --out ."
 }
 
 process SPLIT_PROFILES {

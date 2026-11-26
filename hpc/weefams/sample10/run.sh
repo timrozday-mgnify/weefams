@@ -18,7 +18,7 @@
 #   FRAC=0.02      vertical-tree protein sample: about 2 M proteins, as full/ (FRAC x kept proteins)
 # The cut is still set for 1e9 targets (--wee_z), so weefams are comparable with full/'s.
 source ../common.sh
-: "${PROTEINS:?set PROTEINS to the protein FASTA (plain or .gz)}"
+: "${PROTEINS:?set PROTEINS to the protein FASTA (plain or .gz), or a glob of several}"
 : "${PROFILES:?set PROFILES to the initial profile HMM file}"
 wee --proteins "$PROTEINS" --profiles "$PROFILES" --sample "${SAMPLE:-0.1}" --per "${PER:-5000000}" \
     --chunks "${CHUNKS:-10}" --batches "${BATCHES:-50}" --frac "${FRAC:-0.02}"

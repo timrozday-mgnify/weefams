@@ -21,11 +21,12 @@
 # initial/initial.hmm and pclusters.tsv, exclude/exclude.npz), trace.tsv and report.html. Resubmitting resumes: a
 # finished rung is skipped (results/exclude/exclude.npz exists), an unfinished one resumes.
 source ../common.sh
-: "${PROTEINS:?set PROTEINS to the protein FASTA (plain or .gz)}"
+: "${PROTEINS:?set PROTEINS to the protein FASTA (plain or .gz), or a glob of several}"
 : "${CLUSTERS:?set CLUSTERS to the 30% cluster table (representative, member)}"
 [[ -f ../weefams_0.3.sif ]] || { echo "no ../weefams_0.3.sif: run 00-container first" >&2; exit 1; }
 here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.3.sif
-proteins=$(realpath "$PROTEINS") clusters=$(realpath "$CLUSTERS")
+proteins=$(realpath "$(dirname "$PROTEINS")")/$(basename "$PROTEINS")  # may be a glob: Nextflow expands it
+clusters=$(realpath "$CLUSTERS")
 prev=
 for m in ${LADDER:-50 25 10 5}; do
     dir=$here/rung_m$m

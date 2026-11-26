@@ -17,7 +17,7 @@
 #   FRAC=0.002     protein sample of the vertical tree: about 2 M proteins, twice the laptop's
 #                  exact 1 M test; Jaccard depends on the sampled count per window, not the fraction
 source ../common.sh
-: "${PROTEINS:?set PROTEINS to the protein FASTA (plain or .gz)}"
+: "${PROTEINS:?set PROTEINS to the protein FASTA (plain or .gz), or a glob of several}"
 : "${PROFILES:?set PROFILES to the initial profile HMM file}"
 wee --proteins "$PROTEINS" --profiles "$PROFILES" --per "${PER:-5000000}" --chunks "${CHUNKS:-10}" \
     --batches "${BATCHES:-200}" --frac "${FRAC:-0.002}"

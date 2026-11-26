@@ -8,7 +8,7 @@ One directory per run of `nextflow/weefams.nf` (method: `docs/weefams.md`). Ever
     site.config  common.sh                    shared by every run
     weefams_0.3_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
     weefams_0.3.sif                  built by 00-container
-    inputs/test-1m/                           sub1m.one.faa and cl/c30_cluster.tsv from the laptop's data/scale/
+    inputs/test-1m/                           sub1m.one.faa and c30_cluster.tsv (from the laptop's data/scale/cl/)
     <run>/run.sh                              results/, work/ and the head job's log land here
 ```
 
@@ -51,7 +51,8 @@ Weefams in rungs (`ladder/run.sh`; plan: `docs/weefams-hpc-plan.md`). Each rung:
 3. builds weefams (named `wee_m<min>_<node>`), and marks as covered the proteins whose residues its occurrences cover
    by `COVER` (0.5) or more. Every later rung leaves those out, as proteins searched and as cluster members.
 
-- **Inputs:** `PROTEINS` as `full`'s (any number: all 5.7 × 10⁹ MGnify proteins, or the MGnify90 representatives), and
+- **Inputs:** `PROTEINS` as `full`'s (any number: all 5.7 × 10⁹ MGnify proteins, or the MGnify90 representatives), one
+  FASTA or a glob of several (`PROTEINS='release/mgy_proteins_*.fasta.gz'`: read in name order, plain or gzip), and
   `CLUSTERS`, two columns (representative, member) with a cluster's rows together, as MMseqs2's `createtsv` writes them,
   members named as in `PROTEINS`. Members missing from `PROTEINS` aren't used.
 - **Outputs** per rung, in `rung_m<min>/`: `results/wcollect/weefams.hmm` (the rung's weefams), `results/initial/`

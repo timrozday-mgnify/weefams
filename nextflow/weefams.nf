@@ -146,7 +146,8 @@ process CHAIN {
 workflow {
     none = file("${projectDir}/assets/NO_FILE")
     exclude = params.exclude ? file(params.exclude, checkIfExists: true) : none
-    SHARD_PROTEINS(file(params.proteins, checkIfExists: true), exclude)
+    SHARD_PROTEINS(files(params.proteins, checkIfExists: true).sort(),  // a glob is fine: files in name order
+         exclude)
     ch_shards = SHARD_PROTEINS.out.faa.flatten()
         .map { f -> [ (f.name =~ /shard_(\d+)/)[0][1] as int, f ] }
     pj = SHARD_PROTEINS.out.json.first()

@@ -8,7 +8,8 @@ include { ROUND as ROUND2 } from './round.nf'
 
 workflow {
     none = file("${projectDir}/assets/NO_FILE")
-    SHARD_PROTEINS(file(params.proteins, checkIfExists: true), none)
+    SHARD_PROTEINS(files(params.proteins, checkIfExists: true).sort(),  // a glob is fine: files in name order
+         none)
     ch_shards = SHARD_PROTEINS.out.faa.flatten()
         .map { f -> [ (f.name =~ /shard_(\d+)/)[0][1] as int, f ] }
     pj = SHARD_PROTEINS.out.json.first()
