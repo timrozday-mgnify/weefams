@@ -1,0 +1,15 @@
+[package]
+name = "shardfa"
+version = "0.1.0"
+edition = "2021"
+description = "stages.py shard-proteins in Rust: FASTA (plain or gzip) to two-line shards, sampled and excluded as the Python stage does"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+blake2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

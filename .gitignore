@@ -4,6 +4,7 @@ __pycache__/
 phase1/score/target/
 fastmove/target/
 segjoin/target/
+shardfa/target/
 .nextflow/
 .nextflow.log*
 work/

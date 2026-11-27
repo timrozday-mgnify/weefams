@@ -9,7 +9,37 @@
 // outputs: weefams.hmm, weefams.tsv, weefams.chain.npz (WCOLLECT); weefams.chaintree.npz, weefams.chains.tsv (CHAIN);
 //   initial.hmm and pclusters.tsv (with --clusters); exclude.npz, this rung's covered proteins added (EXCLUDE)
 
-include { SHARD_PROTEINS; SPLIT_PROFILES; PREP_CHUNK; SEARCH } from './round.nf'
+include { SPLIT_PROFILES; PREP_CHUNK; SEARCH } from './round.nf'
+
+// one task per input file (--proteins may be a glob: a release's files, or a previous rung's results/shards/*.faa)
+process SHARD_PART {
+    tag "p${part}"
+    label 'process_single'
+    // symlinks, so the next rung can take this rung's shards as its input (keep this rung's work/ until the ladder ends)
+    publishDir "${params.outdir}/shards", mode: 'symlink', saveAs: { f -> f.endsWith('.faa') ? f.tokenize('/')[-1] : null }
+    input:
+    tuple val(part), path(fa)
+    path exclude
+    output:
+    path "shards/shard_*.faa", emit: faa
+    path "part_*.json", emit: json
+    script:
+    def split = params.per ? "--per ${params.per}" : "--shards ${params.shards}"
+    def sample = params.sample ? "--sample ${params.sample}" : ""
+    def skip = exclude.name == 'NO_FILE' ? '' : "--exclude ${exclude}"
+    "${params.python} ${params.stages} shard-proteins --proteins ${fa} --part ${part} ${split} ${sample} ${skip} --out ."
+}
+
+process SHARD_INDEX {
+    label 'process_single'
+    input:
+    path parts
+    output:
+    path "proteins.json", emit: json
+    script:
+    def sample = params.sample ? "--sample ${params.sample}" : ""
+    "${params.python} ${params.stages} shard-index --parts ${parts} ${sample} --out ."
+}
 
 def stage(cpus, String args) { "STAGE_CPUS=${cpus} SEG_FRAC=${params.frac} ${params.python} ${params.stages} ${args}" }
 
@@ -147,11 +177,13 @@ process CHAIN {
 workflow {
     none = file("${projectDir}/assets/NO_FILE")
     exclude = params.exclude ? file(params.exclude, checkIfExists: true) : none
-    SHARD_PROTEINS(files(params.proteins, checkIfExists: true).sort(),  // a glob is fine: files in name order
-         exclude)
-    ch_shards = SHARD_PROTEINS.out.faa.flatten()
-        .map { f -> [ (f.name =~ /shard_(\d+)/)[0][1] as int, f ] }
-    pj = SHARD_PROTEINS.out.json.first()
+    // files in name order, numbered: protein ids (shard offset + index) are then the same however the tasks run
+    parts = channel.fromList(files(params.proteins, checkIfExists: true).sort().withIndex().collect { f, i -> [i, f] })
+    SHARD_PART(parts, exclude)
+    SHARD_INDEX(SHARD_PART.out.json.collect())
+    pj = SHARD_INDEX.out.json.first()
+    ch_shards = SHARD_PART.out.faa.flatten().combine(pj)  // [global shard number, file], from proteins.json
+        .map { f, j -> [ new groovy.json.JsonSlurper().parse(j).shards.find { it.path == f.name }.shard as int, f ] }
 
     if (params.clusters) {
         // initial profiles from the clusters with >= min_members members left, built from this rung's proteins

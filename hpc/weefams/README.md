@@ -6,8 +6,8 @@ One directory per run of `nextflow/weefams.nf` (method: `docs/weefams.md`). Ever
 <base>/weefams/                               the repository (only nextflow/ is used: the code is in the image)
 <base>/weefams_runs/weefams/                  a copy of this directory
     site.config  common.sh                    shared by every run
-    weefams_0.4_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
-    weefams_0.4.sif                  built by 00-container
+    weefams_0.5_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
+    weefams_0.5.sif                  built by 00-container
     inputs/test-1m/                           sub1m.one.faa and c30_cluster.tsv (from the laptop's data/scale/cl/)
     <run>/run.sh                              results/, work/ and the head job's log land here
 ```
@@ -60,7 +60,11 @@ Weefams in rungs (`ladder/run.sh`; plan: `docs/weefams-hpc-plan.md`). Each rung:
   (every rung's covered proteins so far, a bitmap over MGYP numbers), `trace.tsv`, `report.html`.
 - **Resuming:** a rung with `exclude.npz` is skipped; an unfinished one resumes. Rungs run one after another in one head
   job, so the head job's time limit (30 days) must cover all of them.
-- **Cost:** each rung reads the proteins twice (sharding, and coverage) and the cluster table once (PCLUSTERS, one task).
+- **Cost:** rung 1 shards `PROTEINS` in one task per file (SHARD_PART; with a glob of a release's files they run
+  together), at gzip's speed (shardfa: about 2 M proteins a second a task). Each later rung shards the previous rung's
+  `results/shards/` instead (symlinks into its `work/`: keep every rung's `work/` until the ladder is done), one task
+  per shard, leaving out what is now covered. Each rung also reads its proteins for coverage, and the cluster table
+  once (PCLUSTERS, one task).
   The search is the bulk, as before; later rungs search fewer proteins with more, smaller profiles.
 - **Laptop test** (1 M representatives, `25` then `10`): see `docs/progress.md`.
 

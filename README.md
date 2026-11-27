@@ -23,6 +23,7 @@ phase4/         the pipeline: stages.py (every stage, file in and file out), seg
                 weefams.py (building and cutting weefams), chaining.py, segtree.py, boundaries.py (profile builds);
                 costs.py, prefilter.py and the rest: the explorations behind them
 segjoin/        Rust: the sampled inverted-index join and sparse average linkage (segjoin.py loads it)
+shardfa/        Rust: shard-proteins compiled (the same shards as the Python stage, ~5x faster; stages.py calls it)
 explore/        exploration scripts cited in docs/progress.md (widths, read tests, chaining, kfpfam settings)
 nextflow/       weefams.nf (the weefam workflow), round.nf (shared processes), main.nf (the earlier segment-tree rounds)
 container/      the image: segjoin, kfpfam's filter, Python stages (build.sh)
@@ -39,6 +40,7 @@ Needs [uv](https://docs.astral.sh/uv/), a Rust toolchain and a kfpfam checkout (
 ```bash
 uv sync
 cargo build --release --manifest-path segjoin/Cargo.toml
+cargo build --release --manifest-path shardfa/Cargo.toml   # optional: shard-proteins falls back to Python
 cargo build --release --manifest-path ../kfpfam/filter/Cargo.toml   # or set KFPFAM_FILTER to a filter binary
 uv run python phase4/weefams.py                                      # self-check
 ```
@@ -54,7 +56,7 @@ It gives 691 initial profiles and about 6,160 weefams (see `docs/progress.md`).
 
 ## The image
 
-`container/build.sh` builds `weefams:0.4` for x86_64 and saves `data/container/weefams_0.4_amd64.tar` for Apptainer or
+`container/build.sh` builds `weefams:0.5` for x86_64 and saves `data/container/weefams_0.5_amd64.tar` for Apptainer or
 Singularity (`KFPFAM_SRC` points at kfpfam's `filter` crate, `~/Documents/kfpfam/filter` by default).
 `container/build.sh arm64` builds an image for local tests on Apple silicon (`-profile docker_arm64`).
 

@@ -99,3 +99,18 @@ notes (`phase4.md`) the method cites by section; this log keeps its results.
   keep, so its rungs are sized by its own proteins (before, its ≥ 50 rung took the full table's 2.7 M clusters). A
   trial with `SAMPLE=0.1` and the ladder divided by 10 picks about full scale's clusters. Members as 8-byte arrays, not
   Python ints (killed at 32 GB on the trial). Image 0.4.
+
+## Sharding in parallel, and in Rust (2026-11-27)
+
+- The trial's SHARD_PROTEINS read the release at about 2.7 µs a protein in one Python task: some 4–5 h a rung, every
+  rung. Now `weefams.nf` shards each input file in its own task (SHARD_PART, then SHARD_INDEX numbers the shards into
+  `proteins.json`: protein ids are the same however the tasks run), and later ladder rungs shard the previous rung's
+  shards (published as symlinks), not the whole input.
+- `shardfa/` (Rust): shard-proteins compiled, gzip decompressed on its own thread. Byte-identical shards to the
+  Python stage on 24 cases (plain, gzip in two members, wrapped CRLF lines with blanks and descriptions; sample,
+  exclusion past the bitmap's end, both; `--per` and `--shards`). 5 M proteins (gzip): 2.5 s against Python's 12.4 s and
+  `gzip -dc`'s 2.0 s, so decompression is now the floor. Image 0.5.
+- Fixed: EXCLUDE wrote its `exclude.npz` through the staged previous bitmap of the same name (a symlink), so every
+  rung's published bitmap was overwritten by the next rung's, and a resume could rerun tasks. Found by a local
+  two-rung test: rung 1 from one file and from two files (plain and gzip, a glob) gave identical weefams, candidates and
+  bitmaps (5,390 weefams, 30,997 covered); rung 2 from rung 1's shards: 1,652 weefams, 41,217 excluded in all.

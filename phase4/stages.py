@@ -5,7 +5,8 @@ segpipe.py's; global ids make the outputs independent of how the work is split:
 - protein ids: position in the input FASTA (shard offset + index), Z = the global count;
 - profile and window ids: assigned in order, round by round, by split-profiles.
 
-  stages.py shard-proteins  --proteins F (--shards S | --per N) --out D           D/shard_{s}.faa, D/proteins.json
+  stages.py shard-proteins  --proteins F (--shards S | --per N) [--part f] --out D           D/shard_{s}.faa, D/proteins.json
+  stages.py shard-index     --parts D/part_*.json --out D             D/proteins.json (shards of every part, numbered)
   stages.py split-profiles  --hmms F.. --chunks C --round R [--prev D/profiles_{R-1}.json] --out D
                                                                        D/chunk_{R}_{c}.hmm, D/profiles_{R}.json
   stages.py prep-chunk      --chunk D/chunk_{R}_{c}.hmm --out D        D/chunk_{R}_{c}.tidx, kprep_{R}_{c}/
@@ -117,11 +118,29 @@ def in_sample(header, frac):
 
 def shard_proteins(a):
     """Shards of a.per proteins (or a.shards equal shards: one extra counting pass), two-line FASTA.
-    a.sample: keep only proteins whose name hashes below this fraction (the same ones in any order)."""
-    out = Path(a.out)
+    a.sample: keep only proteins whose name hashes below this fraction (the same ones in any order).
+    a.part: one input file of several, sharded in its own task: writes shards/shard_<part>_<j>.faa (a subdirectory, so
+    that an input named like an output, a previous rung's shard, is never overwritten) and part_<part>.json, which
+    shard-index numbers into proteins.json."""
+    part = getattr(a, "part", None)
+    out = Path(a.out) if part is None else Path(a.out) / "shards"
     out.mkdir(parents=True, exist_ok=True)
     sample = getattr(a, "sample", None)
-    bitmap = load_exclude(getattr(a, "exclude", None))
+    exclude = getattr(a, "exclude", None)
+    exclude = None if not exclude or Path(exclude).name == "NO_FILE" else exclude
+    prefix = "shard_" if part is None else f"shard_{part}_"
+    exe = os.environ.get("SHARDFA", Path(__file__).resolve().parents[1] / "shardfa/target/release/shardfa")
+    if exe and Path(exe).is_file():  # the same shards, ~10x faster, gzip on its own thread (SHARDFA= for Python)
+        cmd = [str(exe), "--proteins", str(a.proteins), "--out", str(out), "--prefix", prefix,
+               *(["--per", str(a.per)] if a.per else ["--shards", str(a.shards)]),
+               *(["--sample", repr(sample)] if sample is not None else []), *(["--exclude", exclude] if exclude else [])]
+        shards, total = [], 0
+        for ln in subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True).stdout.splitlines():  # stderr to the log
+            path, n = ln.split("\t")
+            shards.append({"shard": len(shards), "offset": total, "n": int(n), "path": path})
+            total += int(n)
+        return _shard_json(a, part, out, sample, shards, total)
+    bitmap = load_exclude(exclude)
 
     def kept(r):
         if sample is not None and not in_sample(r[0], sample):
@@ -142,7 +161,7 @@ def shard_proteins(a):
         if o is None or n == per:
             if o:
                 o.close()
-            path = out / f"shard_{len(shards)}.faa"
+            path = out / f"{prefix}{len(shards)}.faa"
             shards.append({"shard": len(shards), "offset": total, "n": 0, "path": path.name})
             o, n = open(path, "w"), 0
         o.write(f"{name}\n{seq}\n")
@@ -151,8 +170,29 @@ def shard_proteins(a):
         shards[-1]["n"] = n
     if o:
         o.close()
-    json.dump({"total": total, "sample": sample, "shards": shards}, open(out / "proteins.json", "w"), indent=1)
+    _shard_json(a, part, out, sample, shards, total)
+
+
+def _shard_json(a, part, out, sample, shards, total):
+    if part is not None:
+        json.dump({"part": part, "shards": [{"n": x["n"], "path": x["path"]} for x in shards]},
+                  open(Path(a.out) / f"part_{part}.json", "w"), indent=1)
+    else:
+        json.dump({"total": total, "sample": sample, "shards": shards}, open(out / "proteins.json", "w"), indent=1)
     print(f"{total:,} proteins in {len(shards)} shards")
+
+
+def shard_index(a):
+    """proteins.json from every part's part_<f>.json: shards numbered in part order, each with its protein offset."""
+    parts = sorted((json.load(open(f)) for f in a.parts), key=lambda x: x["part"])
+    shards, total = [], 0
+    for p in parts:
+        for x in p["shards"]:
+            shards.append({"shard": len(shards), "offset": total, "n": x["n"], "path": x["path"]})
+            total += x["n"]
+    json.dump({"total": total, "sample": a.sample, "shards": shards}, open(Path(a.out) / "proteins.json", "w"),
+              indent=1)
+    print(f"{total:,} proteins in {len(shards)} shards from {len(parts)} parts")
 
 
 def split_profiles(a):
@@ -765,7 +805,9 @@ def exclude(a):
             grown[:len(bitmap)] = bitmap
         bitmap = grown
     np.bitwise_or.at(bitmap, ids >> 3, (1 << (ids & 7)).astype(np.uint8))
-    np.savez_compressed(Path(a.out) / "exclude.npz", bitmap=bitmap)  # mostly zeros
+    dest = Path(a.out) / "exclude.npz"
+    dest.unlink(missing_ok=True)  # it may be the staged a.prev, a symlink to the last rung's: never write through it
+    np.savez_compressed(dest, bitmap=bitmap)  # mostly zeros
     n = int(np.bitwise_count(bitmap).sum(dtype=np.int64))  # not unpackbits: eight times the bitmap
     print(f"exclude: {len(ids):,} proteins covered this round, {n:,} excluded in all")
 
@@ -780,6 +822,11 @@ def main():
     g.add_argument("--per", type=int, help="shards of this many proteins (one pass)")
     p.add_argument("--sample", type=float, help="keep this fraction of proteins, by a hash of the name")
     p.add_argument("--exclude", help="leave out the proteins set in this bitmap (the stage exclude's output)")
+    p.add_argument("--part", type=int, help="this input's number among several, each sharded in its own task")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("shard-index")
+    p.add_argument("--parts", nargs="+", required=True, help="every part_<f>.json")
+    p.add_argument("--sample", type=float)
     p.add_argument("--out", required=True)
     p = sub.add_parser("profile-clusters")
     p.add_argument("--clusters", required=True, help="representative, member: two columns, a cluster's rows together")
@@ -859,7 +906,7 @@ def main():
     p.add_argument("--batches", type=int, default=2)
     a = ap.parse_args()
     {"vtree": vtree, "wextract": wextract, "wbuild": wbuild, "wcollect": wcollect, "weefams-local": weefams_local,
-     "shard-proteins": shard_proteins, "split-profiles": split_profiles, "prep-chunk": prep_chunk, "search": search,
+     "shard-proteins": shard_proteins, "shard-index": shard_index, "split-profiles": split_profiles, "prep-chunk": prep_chunk, "search": search,
      "reconcile": reconcile, "extract": extract, "build": build, "local": local,
      "profile-clusters": profile_clusters, "profile-extract": profile_extract, "profile-build": profile_build,
      "covered": covered, "exclude": exclude}[a.cmd](a)

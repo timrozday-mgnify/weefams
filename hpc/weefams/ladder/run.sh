@@ -20,14 +20,16 @@
 # Each rung runs in rung_m<MIN>/ with its own work/, results/ (weefams.hmm with weefams named wee_m<MIN>_<node>,
 # initial/initial.hmm and pclusters.tsv, exclude/exclude.npz), trace.tsv and report.html. Resubmitting resumes: a
 # finished rung is skipped (results/exclude/exclude.npz exists), an unfinished one resumes.
+# Rung 1 shards PROTEINS, one task per file; each later rung shards the previous rung's results/shards/ (symlinks into
+# its work/), so keep every rung's work/ until the ladder is done.
 source ../common.sh
 : "${PROTEINS:?set PROTEINS to the protein FASTA (plain or .gz), or a glob of several}"
 : "${CLUSTERS:?set CLUSTERS to the 30% cluster table (representative, member)}"
-[[ -f ../weefams_0.4.sif ]] || { echo "no ../weefams_0.4.sif: run 00-container first" >&2; exit 1; }
-here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.4.sif
+[[ -f ../weefams_0.5.sif ]] || { echo "no ../weefams_0.5.sif: run 00-container first" >&2; exit 1; }
+here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.5.sif
 proteins=$(realpath "$(dirname "$PROTEINS")")/$(basename "$PROTEINS")  # may be a glob: Nextflow expands it
 clusters=$(realpath "$CLUSTERS")
-prev=
+prev= input=$proteins
 for m in ${LADDER:-50 25 10 5}; do
     dir=$here/rung_m$m
     mkdir -p "$dir"
@@ -35,11 +37,13 @@ for m in ${LADDER:-50 25 10 5}; do
         echo "rung m$m: clusters with >= $m members${prev:+, leaving out what earlier rungs covered}"
         # its own launch directory, so that -resume resumes this rung; site.config's relative paths are rung_m*/'s
         (cd "$dir" && nextflow run "$repo/nextflow/weefams.nf" -c "$here/../site.config" -w work --outdir results -resume \
-            --container "$sif" --proteins "$proteins" --clusters "$clusters" --min_members "$m" --prefix "wee_m${m}_" \
+            --container "$sif" --proteins "$input" --clusters "$clusters" --min_members "$m" --prefix "wee_m${m}_" \
             --cover "${COVER:-0.5}" ${prev:+--exclude "$prev"} ${SAMPLE:+--sample "$SAMPLE"} \
             --per "${PER:-5000000}" --chunks "${CHUNKS:-10}" --batches "${BATCHES:-200}" --frac "${FRAC:-0.002}")
     fi
     prev=$dir/results/exclude/exclude.npz
     [[ -s $prev ]] || { echo "rung m$m wrote no exclude.npz: stopping" >&2; exit 1; }
+    # the next rung reads this rung's shards (symlinks into its work/, one task each), not the whole input again
+    input="$dir/results/shards/shard_*.faa"
 done
 echo "ladder done: rung_m*/results/wcollect/weefams.hmm"

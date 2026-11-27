@@ -6,3 +6,6 @@
 !segjoin/Cargo.lock
 !segjoin/src/
 !segjoin/segjoin.py
+!shardfa/Cargo.toml
+!shardfa/Cargo.lock
+!shardfa/src/

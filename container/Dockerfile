@@ -1,7 +1,7 @@
-# Segment-tree pipeline image: segjoin (Rust cdylib), kfpfam's filter (Rust binary), Python stages.
+# Segment-tree pipeline image: segjoin (Rust cdylib), kfpfam's filter and shardfa (Rust binaries), Python stages.
 # Build from the repository root, with kfpfam's filter crate as a named context:
 #   docker buildx build -f container/Dockerfile --build-context kfpfam=$HOME/Documents/kfpfam/filter \
-#       --platform linux/amd64 -t weefams:0.4 --load .
+#       --platform linux/amd64 -t weefams:0.5 --load .
 # kfpfam's filter picks AVX-512 (VBMI), AVX2 or SSE4.1 (x86_64) or NEON (aarch64) at run time, so one build per arch.
 # It needs kfpfam's spaced seeds, every diagonal and the tight bound of a band of 15 (9e7bc16 or later).
 
@@ -10,6 +10,10 @@ FROM rust:1.91-slim-bookworm AS rust
 WORKDIR /src/segjoin
 COPY segjoin/Cargo.toml segjoin/Cargo.lock ./
 COPY segjoin/src ./src
+RUN cargo build --release --locked
+WORKDIR /src/shardfa
+COPY shardfa/Cargo.toml shardfa/Cargo.lock ./
+COPY shardfa/src ./src
 RUN cargo build --release --locked
 WORKDIR /src/kfpfam
 COPY --from=kfpfam Cargo.toml Cargo.lock ./
@@ -25,9 +29,11 @@ COPY phase4/*.py /opt/mgx/phase4/
 COPY segjoin/segjoin.py /opt/mgx/segjoin/
 COPY --from=rust /src/segjoin/target/release/libsegjoin.so /opt/mgx/segjoin/target/release/
 COPY --from=rust /src/kfpfam/target/release/filter /usr/local/bin/kfpfam-filter
+COPY --from=rust /src/shardfa/target/release/shardfa /usr/local/bin/shardfa
 ENV KFPFAM_FILTER=/usr/local/bin/kfpfam-filter \
+    SHARDFA=/usr/local/bin/shardfa \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 # smoke test: libraries load, filter runs
 RUN python -c "import sys; sys.path[:0] = ['/opt/mgx/phase4', '/opt/mgx/segjoin']; import stages, segjoin; print('ok')" \
-    && test -x /usr/local/bin/kfpfam-filter
+    && test -x /usr/local/bin/kfpfam-filter && test -x /usr/local/bin/shardfa
