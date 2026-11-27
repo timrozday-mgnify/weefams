@@ -114,3 +114,12 @@ notes (`phase4.md`) the method cites by section; this log keeps its results.
   rung's published bitmap was overwritten by the next rung's, and a resume could rerun tasks. Found by a local
   two-rung test: rung 1 from one file and from two files (plain and gzip, a glob) gave identical weefams, candidates and
   bitmaps (5,390 weefams, 30,997 covered); rung 2 from rung 1's shards: 1,652 weefams, 41,217 excluded in all.
+
+## SEARCH's memory (2026-11-27)
+
+- The trial's SEARCH tasks (5 M proteins a shard, 16 workers) were killed at 32 GB. The forked workers read the shard's
+  sequences as Python objects, so their reference counts were written and each worker copied, over a search, most of
+  the shard's pages. Now the shard is two flat buffers (names, sequences) with offsets; each worker makes sequence
+  objects for its job's candidates only, and candidates are one int64 a pair (not Python sets). On the 1 M test (691
+  profiles, 6 workers): peak RSS summed over processes 6.6 → 3.8 GB (shared buffers counted in every process), the
+  parent 1.0 → 0.6 GB, the same occurrences in the same order, the same HMMER time (185 s). Image 0.6.

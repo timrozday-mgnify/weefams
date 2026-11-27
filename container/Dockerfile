@@ -1,7 +1,7 @@
 # Segment-tree pipeline image: segjoin (Rust cdylib), kfpfam's filter and shardfa (Rust binaries), Python stages.
 # Build from the repository root, with kfpfam's filter crate as a named context:
 #   docker buildx build -f container/Dockerfile --build-context kfpfam=$HOME/Documents/kfpfam/filter \
-#       --platform linux/amd64 -t weefams:0.5 --load .
+#       --platform linux/amd64 -t weefams:0.6 --load .
 # kfpfam's filter picks AVX-512 (VBMI), AVX2 or SSE4.1 (x86_64) or NEON (aarch64) at run time, so one build per arch.
 # It needs kfpfam's spaced seeds, every diagonal and the tight bound of a band of 15 (9e7bc16 or later).
 

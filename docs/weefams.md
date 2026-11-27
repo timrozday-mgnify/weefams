@@ -177,7 +177,7 @@ The cut is the score at which 0.01 false positives are expected over Z = 10⁹ t
 - proteins are sharded and profiles chunked, using global IDs;
 - each round runs filter → search → reconcile (tree) → extract → build;
 - the reconciled result is exact: the Nextflow and local trees are identical;
-- Nextflow DSL2 with docker, apptainer, singularity and slurm profiles, plus a container (`container/Dockerfile`, Rust builds of segjoin and the kfpfam filter). `weefams:0.5` (2026-11-26) has kfpfam r999, initial profiles from clusters and int64 protein ids.
+- Nextflow DSL2 with docker, apptainer, singularity and slurm profiles, plus a container (`container/Dockerfile`, Rust builds of segjoin and the kfpfam filter). `weefams:0.6` (2026-11-26) has kfpfam r999, initial profiles from clusters and int64 protein ids.
 
 **Rerun on 2026-11-11** at W 50 with the short-input rules: 691 profiles × 1 M proteins. Round 0 gave 10,051 windows and 111 nodes selected. Nextflow took 316 s and the local run 248 s, each peaking at 1.4 GB, with identical trees.
 

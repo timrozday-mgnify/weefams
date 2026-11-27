@@ -41,10 +41,10 @@ The first rung gives what the 1 M test gave before (6,206 weefams), now with r99
 Each run has its own directory under `<base>/weefams_runs/weefams/`, a copy of `hpc/weefams/`. Submit from that
 directory; resubmitting resumes.
 
-### A0. Build image 0.5 (laptop; 0.4 before shardfa and per-file shards, 0.3 before PCLUSTERS took --sample)
+### A0. Build image 0.6 (laptop; 0.5 before SEARCH's memory fix, 0.4 before shardfa and per-file shards, 0.3 before PCLUSTERS took --sample)
 
 `container/build.sh` (amd64, with kfpfam's filter from `~/Documents/kfpfam/filter`, which needs `filter seeds`: kfpfam
-9833cf6 or later). It writes `data/container/weefams_0.5_amd64.tar`.
+9833cf6 or later). It writes `data/container/weefams_0.6_amd64.tar`.
 
 ### A1. The container (minutes)
 

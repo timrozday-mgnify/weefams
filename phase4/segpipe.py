@@ -150,7 +150,15 @@ def hit_windows(d, M, lo, hi):
 def _search(job):
     pi, hmm, cand = job
     lo, hi = windows_arr(hmm.M)
-    sub = pyhmmer.easel.DigitalSequenceBlock(ALPH, [G["block"][int(i)] for i in cand])
+    if "sbuf" in G:  # stages.search: the shard as flat buffers, sequences made here for this job's candidates only
+        nb, no, sb, so = G["nbuf"], G["noff"], G["sbuf"], G["soff"]
+        seqs = [pyhmmer.easel.TextSequence(name=nb[no[i]:no[i + 1]].decode(), sequence=sb[so[i]:so[i + 1]].decode())
+                .digitize(ALPH) for i in cand]
+    else:
+        seqs = [G["block"][int(i)] for i in cand]
+    sub = pyhmmer.easel.DigitalSequenceBlock(ALPH, seqs)
+    at = {nm(x.name): int(i) for x, i in zip(seqs, cand)}  # this job's names only: no shard-wide dict in the workers
+    off = G.get("off", 0)  # protein id = shard offset + index in the block
     pl = pyhmmer.plan7.Pipeline(ALPH, E=E, domE=E, Z=Z, domZ=Z)
     rows, n = [], 0
     for h in pl.search_hmm(hmm, sub):
@@ -161,7 +169,7 @@ def _search(job):
         if len(lo):
             j, f, l = hit_windows(d, hmm.M, lo, hi)
             if len(j):
-                p = G["pid"][nm(h.name)]
+                p = off + at[nm(h.name)]
                 rows.append(np.c_[j, np.full(len(j), p), f, l].astype(np.int64))  # protein ids past 2^31
     return pi, n, (np.concatenate(rows) if rows else np.zeros((0, 4), np.int64))
 

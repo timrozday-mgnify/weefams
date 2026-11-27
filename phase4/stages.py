@@ -238,10 +238,19 @@ def search(a):
     tag = f"{a.round}_{a.chunk}"
     t0 = time.time()
     faa = d / sh["path"]
-    with pyhmmer.easel.SequenceFile(faa, digital=True, alphabet=ALPH) as f:
-        block = f.read_block()
-    sp.G.update(block=block, pid={sp.nm(s.name): sh["offset"] + i for i, s in enumerate(block)})
-    local = {sp.nm(s.name): i for i, s in enumerate(block)}
+    # the shard (two-line FASTA) as two flat buffers and offsets, not one Python object a sequence: forked workers
+    # that touch per-sequence objects update their reference counts, so each worker copies the pages they sit on and,
+    # over a search, most of the shard (16 workers x 5 M proteins went past 32 GB)
+    lines = faa.read_bytes().split(b"\n")
+    names = [ln[1:].split(None, 1)[0] for ln in lines[0::2] if ln]
+    seqs = lines[1::2][:len(names)]
+    del lines
+    sp.G.clear()
+    sp.G.update(nbuf=b"".join(names), noff=np.r_[0, np.cumsum([len(x) for x in names])],
+                sbuf=b"".join(seqs), soff=np.r_[0, np.cumsum([len(x) for x in seqs])], off=sh["offset"])
+    del seqs
+    local = {x.decode(): i for i, x in enumerate(names)}
+    del names
     with pyhmmer.plan7.HMMFile(d / meta["path"]) as f:
         hmms = list(f)
     pairs = d / f"pairs_{tag}_{a.shard}.tsv"
@@ -249,17 +258,30 @@ def search(a):
     joined = subprocess.run([str(sp.FILTER), "join", str(d / f"kprep_{tag}"), str(d / f"chunk_{tag}.tidx"), str(sp.BAR),
                              str(sp.GATE), str(sp.BLOCK), str(faa), str(pairs)], check=True, capture_output=True,
                              text=True, env=sp.filter_env(PROCS))
-    cand = defaultdict(set)
+    # candidates as one int64 key a pair (profile << 32 | protein's index in the shard), not Python sets (~70 bytes a
+    # member); then no shard-wide dict and a frozen heap, so that 16 forked workers don't each copy the parent's objects
+    from array import array
+    keys = array("q")
     for ln in open(pairs):
         f = ln.split("\t", 3)
-        cand[int(f[1])].add(local[f[0]])
+        keys.append(int(f[1]) << 32 | local[f[0]])
     pairs.unlink()
-    n_cand = sum(map(len, cand.values()))
+    del local
+    keys = np.unique(np.frombuffer(keys, np.int64))
+    n_cand = len(keys)
+    prof, idx = keys >> 32, keys & 0xFFFFFFFF
+    del keys
+    cut = np.flatnonzero(np.diff(prof)) + 1
     t1 = time.time()
-    # sp._search maps protein names through G["pid"] (global ids) and indexes G["block"] locally
-    jobs = sorted(((i, hmms[i], np.array(sorted(c), np.int64)) for i, c in cand.items()), key=lambda j: -len(j[2]))
+    # sp._search indexes G["block"] by these and gives protein ids as G["off"] + index
+    jobs = sorted(((int(g[0]), hmms[int(g[0])], c) for g, c in zip(np.split(prof, cut), np.split(idx, cut)) if len(c)),
+                  key=lambda j: -len(j[2]))
+    del prof, idx
     wbase = np.r_[0, np.cumsum(meta["windows"])] + meta["window_base"]
     rows, hits = [], 0
+    import gc
+    gc.collect()
+    gc.freeze()  # the forked workers' collections then leave the inherited objects (and their pages) alone
     with ProcessPoolExecutor(PROCS, mp_context=mp.get_context("fork")) as pool:  # raises if a worker dies; Pool hangs
         for pi, n, r in pool.map(sp._search, jobs):
             hits += n

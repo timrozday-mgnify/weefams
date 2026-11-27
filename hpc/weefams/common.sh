@@ -9,7 +9,7 @@ export NXF_OPTS='-Xms1g -Xmx4g'
 
 # wee [nextflow options]: the weefam workflow, results/ and work/ in this directory
 wee() {
-    [[ -f ../weefams_0.5.sif ]] || { echo "no ../weefams_0.5.sif: run 00-container first" >&2; exit 1; }
+    [[ -f ../weefams_0.6.sif ]] || { echo "no ../weefams_0.6.sif: run 00-container first" >&2; exit 1; }
     nextflow run "$REPO/nextflow/weefams.nf" -c ../site.config -w work --outdir results -resume \
-        --container "$(cd .. && pwd)/weefams_0.5.sif" "$@"  # absolute: tasks run in work/
+        --container "$(cd .. && pwd)/weefams_0.6.sif" "$@"  # absolute: tasks run in work/
 }
