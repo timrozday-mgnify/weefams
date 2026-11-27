@@ -274,8 +274,12 @@ def search(a):
     cut = np.flatnonzero(np.diff(prof)) + 1
     t1 = time.time()
     # sp._search indexes G["block"] by these and gives protein ids as G["off"] + index
-    jobs = sorted(((int(g[0]), hmms[int(g[0])], c) for g, c in zip(np.split(prof, cut), np.split(idx, cut)) if len(c)),
-                  key=lambda j: -len(j[2]))
+    # at most BATCH candidates a job: a worker holds its job's sequences (~1 KB each) and every hit's domains and
+    # alignment (5-8 KB) until the job ends, and 16 workers on the 16 biggest profiles at once went past 32 GB. With Z
+    # fixed, E-values don't depend on how candidates are split
+    B = int(os.environ.get("SEARCH_BATCH", 10_000))
+    jobs = sorted(((int(g[0]), hmms[int(g[0])], c[i:i + B]) for g, c in zip(np.split(prof, cut), np.split(idx, cut))
+                   for i in range(0, len(c), B)), key=lambda j: -len(j[2]))
     del prof, idx
     wbase = np.r_[0, np.cumsum(meta["windows"])] + meta["window_base"]
     rows, hits = [], 0

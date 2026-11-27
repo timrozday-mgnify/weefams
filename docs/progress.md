@@ -123,3 +123,12 @@ notes (`phase4.md`) the method cites by section; this log keeps its results.
   objects for its job's candidates only, and candidates are one int64 a pair (not Python sets). On the 1 M test (691
   profiles, 6 workers): peak RSS summed over processes 6.6 → 3.8 GB (shared buffers counted in every process), the
   parent 1.0 → 0.6 GB, the same occurrences in the same order, the same HMMER time (185 s). Image 0.6.
+- The trial on 0.5 (`trace.tsv`): 92 SEARCH tasks finished inside 32 GB and 166 were killed, so the real peak sits near
+  32 GB; Nextflow's `peak_rss` (80–122 GB) sums the RSS of the parent and 16 workers, counting shared pages in each.
+  One task (2.0 M proteins, a chunk of the m100 rung's profiles): 96 M candidates, 11.3 M hits, 77 M occurrences;
+  filter join 709 s, HMMER 2,996 s, both on 16 threads.
+- Measured per worker (USS, 1 M test): ~1 KB per candidate sequence and 5–8 KB per hit (a job's TopHits keeps every
+  hit's domains and alignments until it ends). A job was one profile's candidates, the biggest first, so 16 workers
+  held the 16 biggest profiles' hits at once. Now a job is at most 10,000 candidates (`SEARCH_BATCH`), about 80 MB a
+  worker. Same occurrences (another order), same HMMER time; a two-shard workflow with batches of 200 gave identical
+  weefams, chains and exclusion. Image 0.7.
