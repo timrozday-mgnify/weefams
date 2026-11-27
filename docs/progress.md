@@ -89,3 +89,13 @@ notes (`phase4.md`) the method cites by section; this log keeps its results.
 - **Image 0.3** (Rust 1.91 for kfpfam's AVX-512 code). End to end in the image on a 2% sample. Fixed: the exclusion count
   expanded the bitmap eightfold (10 GB); now about 2.6 GB at most.
 - **Moved** to this repository from the private exploration repository (its commits `bed2695`, `ce06dd7`).
+
+## PCLUSTERS fixed for trials and scale (2026-11-27)
+
+- The HPC table (MGnify90 representatives' 30% clusters): 636 M clusters of 1.66 × 10⁹ members; 83,239 of ≥ 1000,
+  1.37 M of ≥ 100, 2.68 M of ≥ 50, 5.15 M of ≥ 25. The ladder's default first rung (≥ 50) is 27× the 10⁵ profiles the
+  full run's sizes were set for, so a full ladder should start near ≥ 1000.
+- `profile-clusters --sample` (`weefams.nf` passes `--sample`): a trial counts and picks only the members its shards
+  keep, so its rungs are sized by its own proteins (before, its ≥ 50 rung took the full table's 2.7 M clusters). A
+  trial with `SAMPLE=0.1` and the ladder divided by 10 picks about full scale's clusters. Members as 8-byte arrays, not
+  Python ints (killed at 32 GB on the trial). Image 0.4.

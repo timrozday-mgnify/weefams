@@ -23,7 +23,7 @@ Weefams (docs/weefams.md): one search of the initial profiles (round 0), then
 
 Initial profiles from clusters, and the ladder (hpc/weefams/ladder): each rung builds profiles from the clusters with
 >= m members not yet covered, and leaves out the proteins earlier rungs covered.
-  stages.py profile-clusters --clusters T --min-members m [--exclude X] --out D   D/pclusters.tsv, D/pmembers.npy
+  stages.py profile-clusters --clusters T --min-members m [--sample f] [--exclude X] --out D   D/pclusters.tsv, D/pmembers.npy
   stages.py profile-extract  --shard s --of B --dir D                       D/pmem_{s}_{b}.pkl
   stages.py profile-build    --batch b --min-members m [--prefix P] --dir D D/profiles_b{b}.hmm
   stages.py covered          --shard s --cover f --dir D                    D/covered_{s}.npy
@@ -625,10 +625,14 @@ def profile_clusters(a):
     from its a.max_members members of lowest name hash. Writes pclusters.tsv and pmembers.npy (member number, cluster
     index; sorted by number)."""
     import gzip
+    from array import array
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     bitmap = load_exclude(a.exclude)
-    rows, ids, ks, seen = [], [], [], set()
+    # a.sample: only members shard-proteins keeps (in_sample's hash, the same as name_hash), so that a trial's
+    # cluster sizes are its own. ids and ks as 8-byte arrays: hundreds of millions of members as Python ints is 30+ GB
+    below = None if getattr(a, "sample", None) is None else a.sample * 2.0 ** 64
+    rows, ids, ks, seen = [], array("q"), array("q"), set()
     n_clusters = n_proteins = 0
 
     def done(rep, members):
@@ -640,14 +644,19 @@ def profile_clusters(a):
         if rep in seen:
             sys.exit(f"{a.clusters}: {rep}'s rows are not together; sort it by its first column")
         seen.add(rep)
-        num = np.array([mgyp(m) for m in members], np.int64)
-        left = [m for m, x in zip(members, excluded(bitmap, num)) if not x]
+        hm = [(name_hash(m), m) for m in members]
+        if below is not None:
+            hm = [x for x in hm if x[0] < below]
+            if len(hm) < a.min_members:
+                return
+        num = np.array([mgyp(m) for _, m in hm], np.int64)
+        left = [x for x, e in zip(hm, excluded(bitmap, num)) if not e]
         if len(left) < a.min_members:
             return
-        pick = sorted(left, key=name_hash)[:a.max_members]
+        pick = sorted(left)[:a.max_members]
         k = len(rows)
         rows.append((k, rep, len(members), len(left), len(pick)))
-        ids.extend(mgyp(m) for m in pick)
+        ids.extend(mgyp(m) for _, m in pick)
         ks.extend([k] * len(pick))
 
     rep, members = None, []
@@ -661,9 +670,11 @@ def profile_clusters(a):
             members.append(m)
     if rep is not None:
         done(rep, members)
-    order = np.argsort(np.array(ids, np.int64), kind="stable")
-    np.save(out / "pmembers.npy", np.rec.fromarrays([np.array(ids, np.int64)[order], np.array(ks, np.int64)[order]],
-                                                    names="id,k"))
+    ids, ks = np.frombuffer(ids, np.int64), np.frombuffer(ks, np.int64)
+    order = np.argsort(ids, kind="stable")
+    pm = np.empty(len(ids), [("id", np.int64), ("k", np.int64)])
+    pm["id"], pm["k"] = ids[order], ks[order]
+    np.save(out / "pmembers.npy", pm)
     with open(out / "pclusters.tsv", "w") as g:
         g.write("k\trep\tmembers\tremaining\tused\n")
         g.writelines("\t".join(map(str, r)) + "\n" for r in rows)
@@ -774,6 +785,7 @@ def main():
     p.add_argument("--clusters", required=True, help="representative, member: two columns, a cluster's rows together")
     p.add_argument("--min-members", type=int, required=True)
     p.add_argument("--max-members", type=int, default=500)
+    p.add_argument("--sample", type=float, help="count only members shard-proteins --sample keeps")
     p.add_argument("--exclude")
     p.add_argument("--out", required=True)
     p = sub.add_parser("profile-extract")

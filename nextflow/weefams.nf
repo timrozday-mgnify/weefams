@@ -23,7 +23,8 @@ process PCLUSTERS {
     path "pmembers.npy", emit: members
     script:
     def skip = exclude.name == 'NO_FILE' ? '' : "--exclude ${exclude}"
-    "${stage(task.cpus, "profile-clusters --clusters ${clusters} --min-members ${params.min_members} --max-members ${params.max_members} ${skip} --out .")}"
+    def sample = params.sample ? "--sample ${params.sample}" : ""  // a trial's clusters sized by its own proteins
+    "${stage(task.cpus, "profile-clusters --clusters ${clusters} --min-members ${params.min_members} --max-members ${params.max_members} ${sample} ${skip} --out .")}"
 }
 
 process PEXTRACT {

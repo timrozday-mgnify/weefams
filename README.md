@@ -54,7 +54,7 @@ It gives 691 initial profiles and about 6,160 weefams (see `docs/progress.md`).
 
 ## The image
 
-`container/build.sh` builds `weefams:0.3` for x86_64 and saves `data/container/weefams_0.3_amd64.tar` for Apptainer or
+`container/build.sh` builds `weefams:0.4` for x86_64 and saves `data/container/weefams_0.4_amd64.tar` for Apptainer or
 Singularity (`KFPFAM_SRC` points at kfpfam's `filter` crate, `~/Documents/kfpfam/filter` by default).
 `container/build.sh arm64` builds an image for local tests on Apple silicon (`-profile docker_arm64`).
 

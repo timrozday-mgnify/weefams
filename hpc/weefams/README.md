@@ -6,8 +6,8 @@ One directory per run of `nextflow/weefams.nf` (method: `docs/weefams.md`). Ever
 <base>/weefams/                               the repository (only nextflow/ is used: the code is in the image)
 <base>/weefams_runs/weefams/                  a copy of this directory
     site.config  common.sh                    shared by every run
-    weefams_0.3_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
-    weefams_0.3.sif                  built by 00-container
+    weefams_0.4_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
+    weefams_0.4.sif                  built by 00-container
     inputs/test-1m/                           sub1m.one.faa and c30_cluster.tsv (from the laptop's data/scale/cl/)
     <run>/run.sh                              results/, work/ and the head job's log land here
 ```
@@ -54,7 +54,7 @@ Weefams in rungs (`ladder/run.sh`; plan: `docs/weefams-hpc-plan.md`). Each rung:
 - **Inputs:** `PROTEINS` as `full`'s (any number: all 5.7 × 10⁹ MGnify proteins, or the MGnify90 representatives), one
   FASTA or a glob of several (`PROTEINS='release/mgy_proteins_*.fasta.gz'`: read in name order, plain or gzip), and
   `CLUSTERS`, two columns (representative, member) with a cluster's rows together, as MMseqs2's `createtsv` writes them,
-  members named as in `PROTEINS`. Members missing from `PROTEINS` aren't used.
+  members named as in `PROTEINS`. Members missing from `PROTEINS` aren't used. With `SAMPLE`, clusters are sized by their sampled members only, so scale `LADDER` by `SAMPLE` (`SAMPLE=0.1 LADDER="100 25"` picks about what `"1000 250"` picks at full scale).
 - **Outputs** per rung, in `rung_m<min>/`: `results/wcollect/weefams.hmm` (the rung's weefams), `results/initial/`
   (`initial.hmm`, `pclusters.tsv`: each cluster's members, those left and those used), `results/exclude/exclude.npz`
   (every rung's covered proteins so far, a bitmap over MGYP numbers), `trace.tsv`, `report.html`.
