@@ -41,10 +41,10 @@ The first rung gives what the 1 M test gave before (6,206 weefams), now with r99
 Each run has its own directory under `<base>/weefams_runs/weefams/`, a copy of `hpc/weefams/`. Submit from that
 directory; resubmitting resumes.
 
-### A0. Build image 0.8 (laptop; 0.7 before DuckDB and subset.py, 0.6 before SEARCH batched candidates, 0.5 before SEARCH's memory fix, 0.4 before shardfa and per-file shards, 0.3 before PCLUSTERS took --sample)
+### A0. Build image 0.9 (laptop; 0.8 before SEARCH's Viterbi call and propose.py, 0.7 before DuckDB and subset.py, 0.6 before SEARCH batched candidates, 0.5 before SEARCH's memory fix, 0.4 before shardfa and per-file shards, 0.3 before PCLUSTERS took --sample)
 
 `container/build.sh` (amd64, with kfpfam's filter from `~/Documents/kfpfam/filter`, which needs `filter seeds`: kfpfam
-9833cf6 or later). It writes `data/container/weefams_0.8_amd64.tar`.
+9833cf6 or later; SEARCH's Viterbi call needs eff54e4, branch filter-span). It writes `data/container/weefams_0.9_amd64.tar`.
 
 ### A1. The container (minutes)
 
@@ -84,6 +84,16 @@ output is; otherwise `sort -k1,1`), members named as in `PROTEINS` (MGYP + digit
 - **Watch** each rung's first SEARCH tasks' `occurrences`; `scancel` the head job if the projected sum won't fit.
 - **Bring back** per rung: `results/wcollect/weefams.{hmm,tsv,chain.npz}`, `results/chain/`, `results/initial/pclusters.tsv`,
   `trace.tsv`.
+
+### A6. Part C at HPC scale (the `dark` subset)
+
+1. `cd weefams/subset && RELEASE=... CLUSTERS=... sbatch run.sh` (the `dark` and `pfam` subsets).
+2. The `dark` subset's ladder, as `subset/run.sh` says (`ladder-dark/`, `LADDER="25 10 5"`, `PER=500000 FRAC=0.4`):
+   its `rung_m25` is the mask, and `rung_m10` the ladder's own next step to compare with.
+3. `weefams/propose` (hpc/weefams/README.md, "propose"): `STEP=propose`, then `global`, then `report`.
+- **Read in `summary.txt`:** per kind of group, candidates feeding a weefam, residues covered, density (candidates and
+  columns a group), and the lite gates' trade-off, now with groups of hundreds of members.
+- **Compare with `rung_m10`:** the residues its weefams cover in proteins `rung_m25` left, against `global_*`'s.
 
 ## Part B: development, once a library exists
 

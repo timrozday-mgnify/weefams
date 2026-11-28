@@ -3,6 +3,15 @@ revision = 3
 requires-python = ">=3.12"
 
 [[package]]
+name = "archspec"
+version = "0.2.8"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c1/f1/97b5c0aed05367fa68fbb0a19a55e9edb722553638c9bcb169562d704648/archspec-0.2.8.tar.gz", hash = "sha256:a40da17bcc6e9bb5036c1a88720457dc0967e9b353faa4f79d32bc7e55516994", size = 60878, upload-time = "2026-11-25T09:24:29.472Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/13/da/cb0745ee3bc00d0e8da95e3b53a66914acf7dd488fd13eac8ab929be3444/archspec-0.2.8-py3-none-any.whl", hash = "sha256:86bddef275d9660fe4dee2cee969b946eccfbece19aab77341e6c1d674960d5c", size = 87831, upload-time = "2026-11-25T09:24:27.958Z" },
+]
+
+[[package]]
 name = "duckdb"
 version = "2.0.1"
 source = { registry = "https://pypi.org/simple" }
@@ -155,6 +164,24 @@ wheels = [
 ]
 
 [[package]]
+name = "pyopal"
+version = "0.7.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "archspec" },
+    { name = "scoring-matrices" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8a/65/b366f5d097231025f352c184d9c7ec597c946f0d72800b82e68b72aac6bd/pyopal-0.7.4.tar.gz", hash = "sha256:c4c69fc4e71b258979fa0fd4a4bfd6933d104dc4823b9270b512b74d3bd9c49d", size = 2130000, upload-time = "2026-11-05T01:42:28.742Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/62/ef/440bcc8008fec810511e86bb6466ba96f8d6eb568cb109656512cdd18ee3/pyopal-0.7.4-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:b5204350409ed4cb71a9b0532e1564d942c4fea6417fda9809ab83e8fa27526b", size = 444762, upload-time = "2026-11-05T01:42:11.582Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/8e/41664967b70de755302172227a9dccdfaef4e7c76c6e49ba0d424755dcbb/pyopal-0.7.4-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:e445096c1bb04fe55a64da07aab4b8b53064e3905360b38875970d66e7d5e852", size = 254456, upload-time = "2026-11-05T01:42:12.995Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/57/cec3973dd45c4945d600f5d618ed1319da528d4051ccb4ca8ed24dc3f5df/pyopal-0.7.4-cp311-abi3-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b0ab74f914e366989ea1bbdbc62a20bdfea00f04d162aeab330c2eea041cf51d", size = 415316, upload-time = "2026-11-05T01:42:14.449Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/03/d635a8ed38e3fd4dabcc06759f9bfbf165d419aa346dddc38349f7c5cfd1/pyopal-0.7.4-cp311-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b241c06939ef437dc68f53bd3148f498ca63f108f6bf0c2d4228801680150af3", size = 748922, upload-time = "2026-11-05T01:42:16.08Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/84/19781b12550c7fa9e29feb5a0216e7a81bd2ab20b1b4870b074ed044a695/pyopal-0.7.4-cp311-abi3-pyemscripten_2025_0_wasm32.whl", hash = "sha256:7aef8821eb32fde9d4cce4575de130c13377012e36678ae36654db8eba8592d9", size = 194396, upload-time = "2026-11-05T01:42:17.519Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/8f/3e95965fd3e33494e1273c42c625069f6de00d6730b6bcad2d0ac7786700/pyopal-0.7.4-cp311-abi3-win_amd64.whl", hash = "sha256:c3703fe46e29af253ca5df3185be044d5428ce08c0e15554c645ac3d4a333abb", size = 668645, upload-time = "2026-11-05T01:42:19.022Z" },
+]
+
+[[package]]
 name = "pytrimal"
 version = "0.8.5"
 source = { registry = "https://pypi.org/simple" }
@@ -204,6 +231,7 @@ dependencies = [
     { name = "numpy" },
     { name = "pyfamsa" },
     { name = "pyhmmer" },
+    { name = "pyopal" },
     { name = "pytrimal" },
 ]
 
@@ -213,5 +241,6 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.5.4" },
     { name = "pyfamsa", specifier = ">=0.7.0" },
     { name = "pyhmmer", specifier = ">=0.12.3" },
+    { name = "pyopal", specifier = ">=0.7.4" },
     { name = "pytrimal", specifier = ">=0.8.5" },
 ]

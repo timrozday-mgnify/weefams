@@ -140,3 +140,33 @@ notes (`phase4.md`) the method cites by section; this log keeps its results.
   is one of 200 families, each the main family of ≥ 50 groups) and `dark` (no member with a Pfam hit), each drawn at
   random to about 5 M proteins. Checked on the mini release fixture against an independent computation (whole groups,
   sequences, families, no Pfam in `dark`). DuckDB in the image: 0.8. SEARCH back to 64 GB.
+
+## SEARCH: the Viterbi call, confident mode removed (2026-11-28)
+
+- kfpfam's filter makes the call (kfpfam eff54e4, `filter-span`): a banded Plan7 Viterbi per pair, SIMD (NEON, AVX2,
+  SSE; 31.6 µs a pair from 56), an E-value from each profile's Viterbi calibration over Z; a hit under HMMER's cut by
+  `VIT_MARGIN` orders, dropped above it by as much, HMMER for the rest. Tests pass on amd64 under emulation.
+- Confident mode (decoy cuts) made exactly the same calls with the Viterbi on, in the same time, and cost a decoy join
+  per chunk: removed. `path_windows` on every call at once: 1.84 → 0.2 s of an 11 s task.
+- 1 M test against main: join + HMMER 0.27× (46 + 22 s against 68 + 183); 6,277 weefams against 6,197, median
+  self-recall 0.905 against 0.900; 94% matched to a main weefam at member Jaccard ≥ 0.8; covered proteins recall .970,
+  precision .988. Image 0.9.
+
+## Part C: profiles from uncovered regions (2026-11-28, laptop)
+
+The plan is Part C of `weefams-hpc-plan.md`; the measurements, in full, are its C5. On the 1 M sample, masked by the
+1 M test's accepted weefams (`explore/propose*.py`):
+- **Two ways of proposing:** the group's FAMSA alignment, or 50-residue pieces with every pair aligned (pyopal, about
+  2.3 µs a pair) and components of the piece graph. Inside 30% groups they cover the same (13% of uncovered
+  residues each, half of it different); in groups of a weefam's proteins (median 20 clusters a group) pieces cover
+  5.6× the alignment's, at 2× its cost.
+- **K-mer prefilters on pieces** are a constant 5–20× (two 3-mers on one diagonal: 85% of edges, 4.6% of pairs), and
+  lose no candidates: they raise the yield by splitting over-merged components. Edges 5 bits over E ≤ 1 do the same
+  (+22%). For groups too big for all pairs, MMseqs2's prefilter rather than a new pseudo-aligner.
+- **The in-group gate** (the build's self-recall test inside the group) rejects candidates that make weefams: in 30%
+  groups its failures cover twice what its passes do. With no rejection, 80–91% of candidates feed an accepted
+  weefam; three runs cover 4.5% of the uncovered residues, 60–70% of it in proteins outside the candidates' groups.
+- **No rejection doesn't swell SEARCH:** about one candidate a group, 70 columns, a fifth of a ladder profile's
+  columns. At most 9–20% of candidates could be dropped; the lite gate kept is "region recall 0 with ≥ 10 held-out
+  members". The sample's groups are small (a median of 7 held-out members a candidate); `hpc/weefams/propose` repeats
+  this on the `dark` subset's whole groups.

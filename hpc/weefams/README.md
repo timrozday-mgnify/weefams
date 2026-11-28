@@ -6,8 +6,8 @@ One directory per run of `nextflow/weefams.nf` (method: `docs/weefams.md`). Ever
 <base>/weefams/                               the repository (only nextflow/ is used: the code is in the image)
 <base>/weefams_runs/weefams/                  a copy of this directory
     site.config  common.sh                    shared by every run
-    weefams_0.8_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
-    weefams_0.8.sif                  built by 00-container
+    weefams_0.9_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
+    weefams_0.9.sif                  built by 00-container
     inputs/test-1m/                           sub1m.one.faa and c30_cluster.tsv (from the laptop's data/scale/cl/)
     <run>/run.sh                              results/, work/ and the head job's log land here
 ```
@@ -86,6 +86,25 @@ Outputs, per subset: `out/<subset>/proteins.faa`, `clusters.tsv` (the groups' ro
 singletons and groups by size, per subset). Whole groups are kept, so the ladder's minimums mean what they mean at full
 scale. `MIN_SIZE` draws only groups of at least that many members (most groups are singletons). Then a ladder per
 subset, without `SAMPLE` (the commands are in `subset/run.sh`).
+
+## propose
+
+Part C's experiment (`docs/weefams-hpc-plan.md`, C5) on a subset: profiles proposed from the residues a first rung's
+weefams leave uncovered, in 30% groups (`cluster/`) and in groups of a weefam's proteins (`weefam/`), every testable
+candidate run through `weefams.nf` on the masked proteins, then what each lite gate would keep (`summary.txt`).
+`MASK` is that first rung (a weefams.nf run on `PROTEINS`, one FASTA, no `SAMPLE` or exclusion). Three submissions,
+each resumable:
+
+```bash
+cd weefams/propose
+export MASK=../ladder-dark/rung_m25 PROTEINS=../subset/out/dark/proteins.faa CLUSTERS=../subset/out/dark/clusters.tsv
+STEP=propose sbatch run.sh                                  # 32 CPUs: propose.py, both kinds of group
+STEP=global sbatch --cpus-per-task=2 --mem=8G run.sh        # head job: three weefams.nf runs on masked.faa
+STEP=report sbatch --cpus-per-task=4 --mem=96G run.sh       # summary.txt
+```
+
+`NGROUPS` (3,000) groups of each kind, spread over the sizes; `MIN_MEMBERS` 10; piece edges `EXTRA_BITS` (5) over
+E ≤ 1. The global runs shard as the subset ladder does (`PER` 500,000, `FRAC` 0.4).
 
 ## sample10
 

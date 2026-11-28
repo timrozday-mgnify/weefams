@@ -23,7 +23,7 @@ set -euo pipefail
 [[ -f run.sh && -f ../site.config ]] || { echo "submit from the run's directory: cd subset && sbatch run.sh" >&2; exit 1; }
 : "${RELEASE:?set RELEASE to the release directory}"
 : "${CLUSTERS:?set CLUSTERS to the 30% cluster table (representative, member)}"
-sif=../weefams_0.8.sif
+sif=../weefams_0.9.sif
 [[ -f $sif ]] || { echo "no $sif: run 00-container first" >&2; exit 1; }
 bin=$(command -v apptainer || command -v singularity)
 "$bin" exec "$sif" python /opt/mgx/phase4/subset.py --release "$(realpath "$RELEASE")" --clusters "$(realpath "$CLUSTERS")" \
