@@ -74,13 +74,30 @@ Q /= Q.sum()
 G = {}  # shared with forked workers
 
 
-def filter_env(threads):
-    return dict(os.environ, RAYON_NUM_THREADS=str(threads), FILTER_MIN_GAPPED=str(HANDOFF),
+# kfpfam's recall modes for the search (docs/how-it-works.md there): theta, diagonal bar, window gate, gapped hand-off.
+# r99 costs about a third of r999's join and two thirds of join + HMMER, and loses 1.2% of HMMER's weak hits (domain
+# < 60 bits) against r999's 0.06% (691 initial profiles x 50,000 proteins, 2026-11-28).
+MODES = {"r999": (6.4, 17, 16.5, 23.25), "r99": (3.4, 20, 19.5, 26.25)}
+# Confident mode (kfpfam's FILTER_CONFIDENT): a pair skips HMMER when its gapped score plus twice the log2
+# match-to-match transitions under its alignment beats its profile's best decoy score (DECOYS reversed proteins) by
+# CONFIDENT_BITS plus log2(Z / DECOYS), the rise of the best random score from the decoys' size to the search's (at
+# full scale about 10.7 bits with a million decoys, 15 with 50,000).
+# 691 x 50,000 (held-out profiles): 77% of HMMER's hits skip it at precision .999; the 0.1% wrong calls are homologs
+# whose best domain is just past HMMER's cut. 1 M test, r99: join + HMMER 0.49x r999 without it, the same weefams to
+# within member Jaccard 0.8 for 87% (0.5: 99%), median self-recall 0.903 against 0.900.
+CONFIDENT_BITS = float(os.environ.get("CONFIDENT_BITS", 30))
+DECOYS = 1_000_000
+
+
+def filter_env(threads, mode=None):
+    handoff = MODES[mode][3] if mode else HANDOFF
+    return dict(os.environ, RAYON_NUM_THREADS=str(threads), FILTER_MIN_GAPPED=str(handoff),
                 FILTER_BAND=str(BAND), FILTER_DIAGONALS="any")
 
 
-def kfpfam_index(kp, hmms, tidx):
-    """kfpfam's prep (kp/) and tiled index (tidx) of hmms, a T per profile as r999 has it."""
+def kfpfam_index(kp, hmms, tidx, theta=THETA):
+    """kfpfam's prep (kp/) and tiled index (tidx) of hmms, a T per profile as r999 has it (r99: theta 3.4), and the
+    profiles' log2 match-to-match transitions (tmm.f32, for confident mode)."""
     kp, tidx = Path(kp), Path(tidx)
     kp.mkdir(parents=True, exist_ok=True)
     lo = np.vstack([np.log2(np.asarray(h.match_emissions)[1:, :20] / Q) for h in hmms])
@@ -88,13 +105,16 @@ def kfpfam_index(kp, hmms, tidx):
     np.array(np.r_[0, np.cumsum([h.M for h in hmms])], np.uint32).tofile(kp / "offs.u32")
     names = [f"p{i}" for i in range(len(hmms))]  # `filter seeds` keys the thresholds by these
     (kp / "accs.txt").write_text("".join(f"{n}\n" for n in names))
+    tmm = np.concatenate([np.asarray(h.transition_probabilities)[1:h.M + 1, 0] for h in hmms])  # node k's M -> M
+    with np.errstate(divide="ignore"):
+        np.maximum(np.log2(tmm), -100).astype(np.float32).tofile(kp / "tmm.f32")
     (kp / "ga.tsv").write_text("".join(f"{n}\t{THETA_BITS}\t{THETA_BITS}\n" for n in names))
     table, tfile, idx = kp / "seeds.f32", kp / "T.txt", tidx.with_suffix(".idx")
     subprocess.run([str(FILTER), "seeds", str(kp), str(kp / "ga.tsv"), str(table), SHAPE], check=True, capture_output=True)
     quality = np.fromfile(table, "<f4").reshape(-1, 2, NT)[:, 1] * OVERLAP
     quality = np.maximum.accumulate(quality[:, ::-1], 1)[:, ::-1]  # it falls as T rises
     grid = LOWEST + STEP * np.arange(NT)
-    np.savetxt(tfile, [np.interp(-THETA, -q, grid) for q in quality], fmt="%.3f")
+    np.savetxt(tfile, [np.interp(-theta, -q, grid) for q in quality], fmt="%.3f")
     subprocess.run([str(FILTER), "build", str(kp), SHAPE, "0", str(idx)], check=True, capture_output=True,
                    env=dict(os.environ, FILTER_T_FILE=str(tfile)))
     subprocess.run([str(FILTER), "tile", str(kp), str(idx), str(tidx)], check=True, capture_output=True)
