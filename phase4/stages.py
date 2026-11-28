@@ -683,7 +683,7 @@ def weefams_local(a):
     def run(*args):
         subprocess.run(me + [str(x) for x in args], check=True, env=env)
     run("shard-proteins", "--proteins", a.proteins, "--shards", a.shards, "--out", d)
-    run("split-profiles", "--hmms", sp.PROFILES, "--chunks", a.chunks, "--round", 0, "--out", d)
+    run("split-profiles", "--hmms", a.profiles, "--chunks", a.chunks, "--round", 0, "--out", d)
     for c in range(a.chunks):
         run("prep-chunk", "--chunk", d / f"chunk_0_{c}.hmm", "--mode", a.mode, *([] if a.viterbi else ["--no-viterbi"]), "--out", d)
         for s in range(a.shards):
@@ -999,6 +999,7 @@ def main():
     p.add_argument("--dir", default=str(ROOT / "data" / "weefams"))
     p.add_argument("--frac", type=float, default=1.0, help="SEG_FRAC: protein sample of the vertical tree")
     p.add_argument("--proteins", default=str(sp.PROTEINS))
+    p.add_argument("--profiles", default=str(sp.PROFILES), help="the initial profiles (HMMER text)")
     p.add_argument("--mode", choices=sorted(sp.MODES), default="r99")
     p.add_argument("--no-viterbi", dest="viterbi", action="store_false", help="HMMER on every candidate")
     p.add_argument("--shards", type=int, default=4)
