@@ -65,7 +65,7 @@ def gate(cands, seqs, ids):
             e = hmm.evalue_parameters
             rec = float((sc >= wf.e_cut(e.f_lambda, e.f_tau, z=wf.Z_CUT)).mean())
             row.update(M=hmm.M, recall=rec, passed=rec >= wf.SELF_MIN)
-            if row["passed"] and G.get("save_hmm"):
+            if G.get("save_hmm") == ("passed" if row["passed"] else "failed"):
                 buf = io.BytesIO()
                 hmm.write(buf)
                 row["hmm"] = buf.getvalue()
@@ -108,7 +108,7 @@ def by_pieces(seqs, cov):
         return [], 0
     db = pyopal.Database([seqs[i][a:b] for i, a, b in pc])
     mat = ScoringMatrix.from_name("BLOSUM62")
-    thr = math.log2(PIECE * PIECE * len(pc) * (len(pc) - 1) / 2)  # bits for E <= 1 over the group's pairs
+    thr = math.log2(PIECE * PIECE * len(pc) * (len(pc) - 1) / 2) + G.get("extra_bits", 0)  # E <= 1 over the pairs
     parent = list(range(len(pc)))
 
     def find(x):
@@ -117,7 +117,7 @@ def by_pieces(seqs, cov):
             x = parent[x]
         return x
     prot = np.array([p[0] for p in pc])
-    pos, neg, n_pos = [], [], 0
+    pos, neg, n_pos, edges = [], [], 0, []
     rng = np.random.default_rng(len(pc))
     for q, (i, a, b) in enumerate(pc):
         sc = np.array([r.score for r in pyopal.align(seqs[i][a:b], db, mat, gap_open=11, gap_extend=1, threads=1)])
@@ -126,8 +126,7 @@ def by_pieces(seqs, cov):
         hit = np.flatnonzero((bits >= thr) & other)
         if G.get("prefilter"):  # the edge only if the pair also passes the k-mer rule (a prefilter before the SW)
             hit = np.array([t for t in hit if rule_ok(pc, seqs, q, t, G["prefilter"])], np.int64)
-        for t in hit:
-            parent[find(t)] = find(q)
+        edges += [(q, int(t)) for t in hit]
         n_pos += len(hit)
         if G.get("features"):  # pairs for the pseudo-alignment test: every edge, and non-edges at random
             pos += [(q, t) for t in hit]
@@ -136,6 +135,15 @@ def by_pieces(seqs, cov):
     if G.get("features"):
         n_all = int(sum((prot[q + 1:] != prot[q]).sum() for q in range(len(pc))))
         G["feat_out"] = pair_features(pc, seqs, pos, neg, n_pos, n_all)
+    if G.get("min_pair_edges", 1) > 1:  # an edge counts only if its two proteins share this many
+        npair = {}
+        for q, t in edges:
+            k = (prot[q], prot[t]) if prot[q] < prot[t] else (prot[t], prot[q])
+            npair[k] = npair.get(k, 0) + 1
+        edges = [(q, t) for q, t in edges
+                 if npair[(prot[q], prot[t]) if prot[q] < prot[t] else (prot[t], prot[q])] >= G["min_pair_edges"]]
+    for q, t in edges:
+        parent[find(t)] = find(q)
     comp = {}
     for q in range(len(pc)):
         comp.setdefault(find(q), []).append(pc[q])
@@ -296,7 +304,8 @@ def main(a):
             cl[gid[m]] = len(groups) - 1
     G["cl"] = cl
     G["features"] = a.features
-    G.update(methods=a.methods.split(","), prefilter=a.prefilter, save_hmm=a.save_hmm)
+    G.update(methods=a.methods.split(","), prefilter=a.prefilter, save_hmm=a.save_hmm, extra_bits=a.extra_bits,
+             min_pair_edges=a.min_pair_edges)
     if a.masked:  # the proteins with covered residues as X: what a later stage's SEARCH sees
         with open(a.masked, "w") as f:
             for g, (n, s) in enumerate(zip(names, seqs)):
@@ -328,7 +337,7 @@ def main(a):
              "new_msa", "new_pieces", "new_both",
              "t_msa", "t_pieces_align", "t_pieces"]
     ccols = ["rep", "method", "members", "clusters", "train", "test", "M", "recall", "passed"]
-    hfs = {m: open(out / f"passed_{m}.hmm", "wb") for m in G["methods"]} if a.save_hmm else {}
+    hfs = {m: open(out / f"{a.save_hmm}_{m}.hmm", "wb") for m in G["methods"]} if a.save_hmm else {}
     with mp.get_context("fork").Pool(a.procs) as pool, open(out / "groups.tsv", "w") as fg, \
             open(out / "candidates.tsv", "w") as fc:
         fg.write("\t".join(gcols) + "\n")
@@ -371,7 +380,11 @@ if __name__ == "__main__":
     ap.add_argument("--procs", type=int, default=6)
     ap.add_argument("--methods", default="msa,pieces")
     ap.add_argument("--prefilter", help="a k-mer rule a piece pair must also pass to be an edge, e.g. d3>=2")
-    ap.add_argument("--save-hmm", action="store_true", help="passed_<method>.hmm: the candidates past the gate")
+    ap.add_argument("--save-hmm", choices=("passed", "failed"),
+                    help="<passed|failed>_<method>.hmm: the testable candidates the gate passed, or failed")
+    ap.add_argument("--extra-bits", type=float, default=0, help="stricter edges: this many bits over E <= 1")
+    ap.add_argument("--min-pair-edges", type=int, default=1,
+                    help="stricter linkage: an edge counts only if its two proteins share this many edges")
     ap.add_argument("--masked", help="write the proteins here, covered residues as X")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()

@@ -287,6 +287,38 @@ covered residues as X, the gated candidates as initial profiles; `search-confide
 - **Cost:** each global run took 19–30 s on 6 threads, next to 34 s (30% groups) and 7 min (weefam groups) of
   proposing.
 
+**What the gate drops** (`--save-hmm failed`: testable candidates under the gate's recall, through the same run):
+
+| | 30% groups, msa | 30% groups, pieces | weefam groups, pieces (1,000 groups) |
+| --- | ---: | ---: | ---: |
+| failed candidates | 986 | 1,044 | 628 |
+| giving ≥ 1 weefam (passed candidates: above) | 84% (96%) | 89% (96%) | 67% (86%) |
+| weefams (median self-recall) | 1,511 (0.96) | 1,513 (0.96) | 373 (0.86) |
+| uncovered residues covered | 3.03 M | 2.91 M | 0.67 M |
+
+- **In 30% groups the gate drops more than it keeps:** its failures cover twice the residues its passes do, and
+  their weefams pass self-recall as often. With 5–12 training members and a handful of held-out fragments, the
+  held-out recall at a 10⁹ cut says more about the group's size than the region. The whole-pipeline test, with the
+  recruited members, decides better.
+- **In weefam groups it separates somewhat** (67% against 86%), but its failures still add a sixth of what its
+  passes cover.
+- **So the gate as built is too strict to drop candidates outright.** Either let every testable candidate through to
+  the global search and the build's own test (what the global runs cost here is seconds), or gate on something
+  that doesn't need many members: decoy scores, information per column, or low-complexity and disorder masks.
+
+**Stricter linkage** (the same 789 weefam groups; the gate's passes, so read it against the gate's caveat above):
+
+| linkage | past the gate | uncovered residues covered |
+| --- | ---: | ---: |
+| connected components, E ≤ 1 | 272 | 5.9% |
+| edges 5 bits over E ≤ 1 | 391 | **7.2%** |
+| edges 10 bits over | 396 | 6.5% |
+| two edges a protein pair | 314 | 7.0% |
+| two edges a pair, and d3 ≥ 2 | 327 | 6.9% |
+| d3 ≥ 2 alone | 321 | 6.5% |
+
+5 bits over E ≤ 1 gives a fifth more than plain components; tighter thresholds start splitting real regions.
+
 ## Open questions
 
 - **COVER:** a protein half covered by one rung leaves its other half to no later rung. 0.5 is a first setting; the
