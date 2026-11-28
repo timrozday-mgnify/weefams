@@ -132,3 +132,11 @@ notes (`phase4.md`) the method cites by section; this log keeps its results.
   held the 16 biggest profiles' hits at once. Now a job is at most 10,000 candidates (`SEARCH_BATCH`), about 80 MB a
   worker. Same occurrences (another order), same HMMER time; a two-shard workflow with batches of 200 gave identical
   weefams, chains and exclusion. Image 0.7.
+
+## Development subsets (2026-11-27)
+
+- The 10% trial's SEARCH tasks (2 M proteins × a tenth of 80,000 profiles) take about an hour on 16 CPUs each, too
+  slow for development. `phase4/subset.py` (`hpc/weefams/subset`): whole 30% groups, `pfam` (groups whose main family
+  is one of 200 families, each the main family of ≥ 50 groups) and `dark` (no member with a Pfam hit), each drawn at
+  random to about 5 M proteins. Checked on the mini release fixture against an independent computation (whole groups,
+  sequences, families, no Pfam in `dark`). DuckDB in the image: 0.8. SEARCH back to 64 GB.

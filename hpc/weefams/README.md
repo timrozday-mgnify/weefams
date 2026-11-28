@@ -6,8 +6,8 @@ One directory per run of `nextflow/weefams.nf` (method: `docs/weefams.md`). Ever
 <base>/weefams/                               the repository (only nextflow/ is used: the code is in the image)
 <base>/weefams_runs/weefams/                  a copy of this directory
     site.config  common.sh                    shared by every run
-    weefams_0.7_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
-    weefams_0.7.sif                  built by 00-container
+    weefams_0.8_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
+    weefams_0.8.sif                  built by 00-container
     inputs/test-1m/                           sub1m.one.faa and c30_cluster.tsv (from the laptop's data/scale/cl/)
     <run>/run.sh                              results/, work/ and the head job's log land here
 ```
@@ -67,6 +67,25 @@ Weefams in rungs (`ladder/run.sh`; plan: `docs/weefams-hpc-plan.md`). Each rung:
   once (PCLUSTERS, one task).
   The search is the bulk, as before; later rungs search fewer proteins with more, smaller profiles.
 - **Laptop test** (1 M representatives, `25` then `10`): see `docs/progress.md`.
+
+## subset
+
+Development subsets, so a ladder runs in hours (`phase4/subset.py`, one DuckDB job): whole 30% groups, drawn at random
+to about `TARGET` proteins each, of two kinds.
+- `pfam`: groups whose main Pfam family (the family most of its members hit) is one of `FAMILIES` (200) families drawn at
+  random from those that are the main family of at least `MIN_GROUPS` (50) groups: few families over many groups, so
+  many groups' profiles share Pfam annotations and merge.
+- `dark`: groups with no member hit by any Pfam family in the release.
+
+```bash
+cd weefams/subset && RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv sbatch run.sh
+```
+
+Outputs, per subset: `out/<subset>/proteins.faa`, `clusters.tsv` (the groups' rows of `CLUSTERS`), `groups.tsv`
+(representative, members, members with Pfam, main family); `out/families.tsv`, `out/summary.json` (groups, proteins,
+singletons and groups by size, per subset). Whole groups are kept, so the ladder's minimums mean what they mean at full
+scale. `MIN_SIZE` draws only groups of at least that many members (most groups are singletons). Then a ladder per
+subset, without `SAMPLE` (the commands are in `subset/run.sh`).
 
 ## sample10
 
