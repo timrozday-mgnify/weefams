@@ -46,7 +46,7 @@ process PREP_CHUNK {
     output:
     tuple path(hmm), path("${hmm.baseName}.tidx"), path("kprep_*"), emit: index
     script:
-    "${stage(task.cpus, "prep-chunk --chunk ${hmm} --out .")}"
+    "${stage(task.cpus, "prep-chunk --chunk ${hmm} --no-viterbi --out .")}"  // main.nf: HMMER on every candidate, as before
 }
 
 process SEARCH {

@@ -74,13 +74,28 @@ Q /= Q.sum()
 G = {}  # shared with forked workers
 
 
-def filter_env(threads):
-    return dict(os.environ, RAYON_NUM_THREADS=str(threads), FILTER_MIN_GAPPED=str(HANDOFF),
+# kfpfam's recall modes for the search (docs/how-it-works.md there): theta, diagonal bar, window gate, gapped hand-off.
+# r99 costs about a third of r999's join and two thirds of join + HMMER, and loses 1.2% of HMMER's weak hits (domain
+# < 60 bits) against r999's 0.06% (691 initial profiles x 50,000 proteins, 2026-11-28).
+MODES = {"r999": (6.4, 17, 16.5, 23.25), "r99": (3.4, 20, 19.5, 26.25)}
+# The Viterbi call (kfpfam's FILTER_VITERBI and FILTER_VITERBI_CAL): every candidate pair gets a Plan7
+# Viterbi in the band of its diagonals at the bar, scored as HMMER scores its Viterbi path (local entry, length model)
+# and given an E-value by the profile's own Viterbi calibration over Z, in the filter. Under HMMER's cut (E) by
+# VIT_MARGIN orders a hit, its windows from the path; above it by as much, dropped; HMMER for the rest. 691 x 50,000, r99, 10^2: 90.5% of hits without HMMER at
+# precision .996 (with confident mode, since removed: the Viterbi alone makes the same calls,
+# 1 M test shard 0 x chunk 0), 0.4% of hits lost, HMMER on 9% of the candidates; the windows of these
+# hits from the path, 89% HMMER's (94% of the shared ones' ends within 5 residues).
+VIT_MARGIN = float(os.environ.get("VIT_MARGIN", 2))
+
+
+def filter_env(threads, mode=None):
+    handoff = MODES[mode][3] if mode else HANDOFF
+    return dict(os.environ, RAYON_NUM_THREADS=str(threads), FILTER_MIN_GAPPED=str(handoff),
                 FILTER_BAND=str(BAND), FILTER_DIAGONALS="any")
 
 
-def kfpfam_index(kp, hmms, tidx):
-    """kfpfam's prep (kp/) and tiled index (tidx) of hmms, a T per profile as r999 has it."""
+def kfpfam_index(kp, hmms, tidx, theta=THETA):
+    """kfpfam's prep (kp/) and tiled index (tidx) of hmms, a T per profile as r999 has it (r99: theta 3.4),."""
     kp, tidx = Path(kp), Path(tidx)
     kp.mkdir(parents=True, exist_ok=True)
     lo = np.vstack([np.log2(np.asarray(h.match_emissions)[1:, :20] / Q) for h in hmms])
@@ -88,13 +103,18 @@ def kfpfam_index(kp, hmms, tidx):
     np.array(np.r_[0, np.cumsum([h.M for h in hmms])], np.uint32).tofile(kp / "offs.u32")
     names = [f"p{i}" for i in range(len(hmms))]  # `filter seeds` keys the thresholds by these
     (kp / "accs.txt").write_text("".join(f"{n}\n" for n in names))
+    tr = np.vstack([np.asarray(h.transition_probabilities)[1:h.M + 1] for h in hmms])  # node k's transitions out
+    with np.errstate(divide="ignore"):
+        tr = np.maximum(np.log2(tr), -100).astype(np.float32)
+    tr.tofile(kp / "trans7.f32")  # all seven, HMMER's order, for the Viterbi (FILTER_VITERBI)
+    (kp / "vcal.txt").write_text("".join(f"{h.evalue_parameters.v_mu} {h.evalue_parameters.v_lambda}\n" for h in hmms))
     (kp / "ga.tsv").write_text("".join(f"{n}\t{THETA_BITS}\t{THETA_BITS}\n" for n in names))
     table, tfile, idx = kp / "seeds.f32", kp / "T.txt", tidx.with_suffix(".idx")
     subprocess.run([str(FILTER), "seeds", str(kp), str(kp / "ga.tsv"), str(table), SHAPE], check=True, capture_output=True)
     quality = np.fromfile(table, "<f4").reshape(-1, 2, NT)[:, 1] * OVERLAP
     quality = np.maximum.accumulate(quality[:, ::-1], 1)[:, ::-1]  # it falls as T rises
     grid = LOWEST + STEP * np.arange(NT)
-    np.savetxt(tfile, [np.interp(-THETA, -q, grid) for q in quality], fmt="%.3f")
+    np.savetxt(tfile, [np.interp(-theta, -q, grid) for q in quality], fmt="%.3f")
     subprocess.run([str(FILTER), "build", str(kp), SHAPE, "0", str(idx)], check=True, capture_output=True,
                    env=dict(os.environ, FILTER_T_FILE=str(tfile)))
     subprocess.run([str(FILTER), "tile", str(kp), str(idx), str(tidx)], check=True, capture_output=True)
