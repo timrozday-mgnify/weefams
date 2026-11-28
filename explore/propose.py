@@ -63,9 +63,18 @@ def gate(cands, seqs, ids):
             hmm = wf.build_trim([region(m, wf.CONTEXT)[0] for m in tr], by="re", width=wf.WIDTH, ere=wf.ERE)
             sc = wf.region_scores(hmm, wf.read_fragments([region(m, PIECE // 2) for m in te]))
             e = hmm.evalue_parameters
-            rec = float((sc >= wf.e_cut(e.f_lambda, e.f_tau, z=wf.Z_CUT)).mean())
+            cut = wf.e_cut(e.f_lambda, e.f_tau, z=wf.Z_CUT)
+            rec = float((sc >= cut).mean())
             row.update(M=hmm.M, recall=rec, passed=rec >= wf.SELF_MIN)
-            if G.get("save_hmm") == ("passed" if row["passed"] else "failed"):
+            # member-light signals for a lite gate: whole held-out regions (not read fragments), training regions,
+            # reversed regions (decoys), information per column
+            row["rec_region"] = float((wf.region_scores(hmm, [region(m, PIECE // 2) for m in te]) >= cut).mean())
+            row["rec_train"] = float((wf.region_scores(hmm, [region(m, PIECE // 2) for m in tr]) >= cut).mean())
+            rev = [(seqs[m[0]][m[1] - 1:m[2]][::-1], 1, m[2] - m[1] + 1) for m in mem]
+            row["decoy_max"] = float(wf.region_scores(hmm, rev).max() - cut)
+            em = np.asarray(hmm.match_emissions)[1:, :20]
+            row["info"] = float((em * np.log2(np.maximum(em, 1e-9) / wf.BG)).sum(1).mean())
+            if G.get("save_hmm") in ("all", "passed" if row["passed"] else "failed"):
                 buf = io.BytesIO()
                 hmm.write(buf)
                 row["hmm"] = buf.getvalue()
@@ -271,8 +280,9 @@ def one(group):
         out["clusters"] = len({G["cl"][g] for g in gids})
         for k, v in G.pop("feat_out", {}).items():
             out[k] = v
-        rows = [dict(r, method=m, rep=rep, clusters=len({G["cl"][gids[x[0]]] for x in r["mem"]}))
-                for m, rs in (("msa", ra), ("pieces", rb)) for r in rs]
+        rows = [dict(r, method=m, rep=rep, clusters=len({G["cl"][gids[x[0]]] for x in r["mem"]}),
+                     name=f"{m}_{rep}_{k}", residues=sum(x[2] - x[1] + 1 for x in r["mem"]))
+                for m, rs in (("msa", ra), ("pieces", rb)) for k, r in enumerate(rs)]
     return out, rows
 
 
@@ -336,7 +346,8 @@ def main(a):
     gcols = ["rep", "members", "with_segments", "clusters", "uncovered", "pieces", "edges", "pairs", *FILTERS,
              "new_msa", "new_pieces", "new_both",
              "t_msa", "t_pieces_align", "t_pieces"]
-    ccols = ["rep", "method", "members", "clusters", "train", "test", "M", "recall", "passed"]
+    ccols = ["name", "rep", "method", "members", "clusters", "residues", "train", "test", "M", "recall", "passed",
+             "rec_region", "rec_train", "decoy_max", "info"]
     hfs = {m: open(out / f"{a.save_hmm}_{m}.hmm", "wb") for m in G["methods"]} if a.save_hmm else {}
     with mp.get_context("fork").Pool(a.procs) as pool, open(out / "groups.tsv", "w") as fg, \
             open(out / "candidates.tsv", "w") as fc:
@@ -345,10 +356,10 @@ def main(a):
         for n, (g, rows) in enumerate(pool.imap_unordered(one, groups, chunksize=1), 1):
             fg.write("\t".join(",".join(f"{x:.4g}" for x in v) if isinstance(v := g.get(c, ""), tuple) else str(v)
                                 for c in gcols) + "\n")
-            fc.writelines("\t".join(str(r[c]) for c in ccols) + "\n" for r in rows)
-            for k, r in enumerate(rows):
+            fc.writelines("\t".join(str(r.get(c, "")) for c in ccols) + "\n" for r in rows)
+            for r in rows:
                 if "hmm" in r:  # a name of its own: method, group, candidate
-                    hfs[r["method"]].write(r["hmm"].replace(b"NAME  m\n", f"NAME  {r['method']}_{r['rep']}_{k}\n".encode(), 1))
+                    hfs[r["method"]].write(r["hmm"].replace(b"NAME  m\n", f"NAME  {r['name']}\n".encode(), 1))
             if n % 100 == 0:
                 print(f"{n:,} groups", flush=True)
 
@@ -380,7 +391,7 @@ if __name__ == "__main__":
     ap.add_argument("--procs", type=int, default=6)
     ap.add_argument("--methods", default="msa,pieces")
     ap.add_argument("--prefilter", help="a k-mer rule a piece pair must also pass to be an edge, e.g. d3>=2")
-    ap.add_argument("--save-hmm", choices=("passed", "failed"),
+    ap.add_argument("--save-hmm", choices=("passed", "failed", "all"),
                     help="<passed|failed>_<method>.hmm: the testable candidates the gate passed, or failed")
     ap.add_argument("--extra-bits", type=float, default=0, help="stricter edges: this many bits over E <= 1")
     ap.add_argument("--min-pair-edges", type=int, default=1,

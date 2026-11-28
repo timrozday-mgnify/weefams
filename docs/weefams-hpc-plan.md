@@ -319,6 +319,43 @@ covered residues as X, the gated candidates as initial profiles; `search-confide
 
 5 bits over E ≤ 1 gives a fifth more than plain components; tighter thresholds start splitting real regions.
 
+**No rejection, edges 5 bits over** (`--save-hmm all`, every testable candidate through the whole pipeline;
+`explore/propose_lite.py`):
+
+| | 30% groups, msa | 30% groups, pieces | weefam groups, pieces |
+| --- | ---: | ---: | ---: |
+| testable candidates (groups) | 1,330 (1,432) | 1,460 (1,432) | 5,460 (4,709) |
+| feeding an accepted weefam | 87% | 91% | 80% |
+| weefams | 2,129 | 2,177 | 2,275 |
+| uncovered residues covered | 4.24 M | 4.13 M | 2.08 M |
+| candidates a group: median (p90, max) | 1 (1, 3) | 1 (2, 4) | 0 (3, 17) |
+| per 100 members with an uncovered segment | 5.9 | 6.5 | 1.8 |
+| columns (per 1,000 uncovered residues of their groups) | 94 k (15) | 93 k (15) | 317 k (5.4) |
+
+- **Three times the gated runs' coverage** (4.1–4.2 M against 1.35–1.43 M in 30% groups). All three runs together:
+  5.93 M residues, 4.5% of the 132 M uncovered (pieces in both kinds of group: 5.39 M).
+- **The reference set doesn't grow much without rejection.** About one candidate a group, 70 columns each. The
+  ladder's own initial profile for a 30% group is the whole cluster's profile, median 336 columns (rung 1: 691
+  profiles, 232 k columns). SEARCH's cost goes with columns, so a group's candidates cost about a fifth of its rung
+  profile.
+- **Little to save by rejecting:** 9–20% of candidates feed no weefam, the most any gate could drop. No in-group
+  signal finds them on these groups (a median of 7 held-out members a candidate):
+
+  | rule (weefam groups) | candidates kept | coverage kept |
+  | --- | ---: | ---: |
+  | the gate (fragment recall ≥ 0.5) | 0.47 | 0.69 |
+  | region recall > 0 | 0.71 | 0.92 |
+  | reject region recall 0 only with ≥ 5 held out | 0.87 | 0.96 |
+  | reject region recall 0 only with ≥ 10 held out | 0.96 | 0.98 |
+  | members ≥ 10 | 0.76 | 0.94 |
+
+  In 30% groups every rule that drops more than a tenth of the candidates loses more than a tenth of the coverage.
+  Decoys (reversed regions) never reached a cut, and information per column is fixed by the build's weighting
+  (`ERE`), so neither separates.
+- **Lite rejection, then:** reject only where the group gives the test enough evidence (region recall 0 with ≥ 10
+  held-out members). It bites rarely on the sample's small groups; the HPC's groups are larger, so measure its
+  reach on the `dark` subset before relying on it.
+
 ## Open questions
 
 - **COVER:** a protein half covered by one rung leaves its other half to no later rung. 0.5 is a first setting; the
