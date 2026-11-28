@@ -131,6 +131,231 @@ found, about 7× cheaper (stand-ins).
 Chaining runs per rung (CHAIN). Rungs' weefams share no proteins (a covered protein is left out of later rungs), so
 links across rungs need B3. Extension into full families works on whole proteins with long models: use `hmmsearch`.
 
+## Part C: beyond the cluster ladder (plan, 2026-11-28)
+
+Every stage after the first is one loop, run with looser groups each time:
+
+1. **Propose** profiles from the residues no weefam covers, inside a group of probably related proteins.
+2. **Gate** each inside its own group: the weefam build's test (`build_trim` on the training members, read-fragment
+   self-recall of the held-out members at the cut for 10⁹ proteins). A profile that fails is dropped before any search.
+3. **Recruit** the survivors against every protein, uncovered residues only: SEARCH, as now.
+4. **Merge and build:** the vertical tree, the build and the cuts, as now.
+5. **Mask** what the new weefams cover.
+
+Global cost is about (profiles past the gate) × (residues still uncovered); within-group cost is about the sum of
+the squares of the group sizes, with groups capped by sampling. Neither is ever an unconstrained all-vs-all.
+
+### C0. What every stage needs
+
+- **A residue mask** in place of protein exclusion (`COVER`): an interval list per protein, and searches over the
+  uncovered segments. On the 1 M test, 93% of uncovered residues are in proteins with no occurrence at all, so it
+  matters little there. It matters once Pfam covers most multi-domain proteins and their uncovered regions are the
+  targets.
+- **Occurrences stand in for weefam hits** in the mask: the occurrences of windows in accepted weefams, rather than a
+  search of every new weefam each stage. Check once on a slice against a real search of the weefams.
+- **Provenance per weefam** (stage and group). Pfam can't be the answer key for Pfam-seeded weefams; held-out
+  self-recall and reads carry the evaluation.
+
+### C1. Pfam-seeded weefams
+
+- **Initial profiles:** Pfam 38.1, cut into 50-column windows (step 25; models under 50 columns whole). The build's
+  context and 40–100-column trim do the trimming and extending; self-recall drops the bad windows.
+- **Occurrences without SEARCH:** from the release's `mgy_proteins_pfam` table (the same release, Pfam 38.1): which
+  windows from `hmm_from..hmm_to`, residues by interpolation in the envelope. HMMER only if interpolation is too rough,
+  and then only for the ≤ 300 sampled members a weefam aligns (`hm-annotate ENGINE=release` re-aligns release pairs).
+- **Then recruit** the weefams against all proteins (SEARCH): members below GA and fragments. The first mask.
+- **Smarter splitting, if the crude one loses:** cuts where many release hits start or end inside a model, and at
+  low-information stretches. Compare with the crude chop on the reads test first, on `subset.py`'s `pfam` subset.
+
+### C2. Large 30% groups, uncovered regions
+
+A ladder of group sizes (500+, 100+, 50+, 25+, 10+), each rung searching fewer uncovered residues. Proposals inside a
+group by one of the methods below (C4); C5's first result compares two of them.
+
+### C3. Groups the weefams define, looser each round
+
+| level | group | candidates within it |
+| --- | --- | --- |
+| C3a, anchored slots | proteins whose uncovered region lies between the same two weefams (or chains), in order | the slot's regions aligned directly, similar lengths |
+| C3b, shared architecture | proteins sharing ≥ k weefams, across 30% groups | the uncovered regions all-vs-all (C4) |
+| C3c, shared neighbourhood | proteins sharing any weefam, chain or clan of chains | the same, smaller k, capped groups |
+| C3d, residue clustering | the uncovered regions themselves | MMseqs2 cascaded clustering, 30% then lower |
+
+Genomic neighbourhood (adjacent genes on a contig) is a constraint independent of sequence, if the sequence levels
+run dry.
+
+**Stopping:** newly covered residues per CPU-hour, per level; stop a level below a fixed rate. Report what is left:
+disordered, low-complexity and transmembrane-only regions, linkers under 40 residues (extend the neighbouring weefam
+instead), singletons.
+
+### C4. How to align inside a group: set by how many pieces the group leaves
+
+| pieces (50 aa, step 25) | method | tool |
+| --- | --- | --- |
+| up to ~10⁵ (a 30% group, a slot) | every pair, SIMD Smith-Waterman | pyopal (Opal), or MMseqs2 `--exhaustive-search` |
+| ~10⁵–10⁷ (C3b, C3c) | k-mer prefilter at the loose rate the group allows, then SW | MMseqs2 `-s 7.5`, DIAMOND `--ultra-sensitive` |
+| beyond (C3d) | clustering, not all-vs-all | MMseqs2 cascaded clustering, DIAMOND's clustering |
+
+The 60-residue all-vs-all rejected for SEARCH (cross-cluster pieces score a median 31 bits; at 2 × 10¹⁰ pieces no
+seed rule keeps more than ~30% of them at the random rate needed) doesn't carry over: inside a group the pieces are
+closer, and few enough to align every pair. From piece alignments to regions (as ADDA did): a graph of pieces with
+significant alignments as edges, a protein's touching pieces joined, a component's regions a candidate.
+
+Without sequence all-vs-all: structure domain parsers (Merizo, Chainsaw) on the ESM Metagenomic Atlas's MGnify90
+structures, Foldseek to cluster the domains. Check first how much of this release the atlas covers, and whether
+domain-sized pieces suit weefams (40–100 columns, often sub-domain).
+
+### C5. First result: proposing in 30% groups (`explore/propose.py`, laptop)
+
+The 1 M sample's own 30% groups with ≥ 10 members (3,142; 1,432 with ≥ 10 members holding an uncovered segment of
+≥ 40 aa), masked by the 1 M test's accepted weefams' occurrences. Two ways of proposing, the same gate:
+
+| | msa: group alignment, runs of ≥ 40 match columns mostly uncovered | pieces: uncovered segments in 50-aa pieces, every pair aligned (pyopal), E ≤ 1 over the group's pairs, components |
+| --- | ---: | ---: |
+| candidates (≥ 5 training members) | 1,594 (1,331) | 2,681 (1,390) |
+| past the gate | 344 | 344 |
+| uncovered residues covered | 818,138 (13.1%) | 832,725 (13.3%) |
+| CPU-s, all groups | 78 | 114 (78 aligning 232,008 pieces) |
+
+- **They find different regions:** 531 k residues by both, 287 k by msa only, 302 k by pieces only; together 18%.
+- **Partly covered groups yield most:** together 24% of their uncovered residues (264 groups), against 16% in groups
+  with nothing covered (878) and 17% in mostly covered ones (290).
+- **The gate is strict on small groups:** median held-out recall 0.25. These groups have 10–24 members, so about 5–12
+  training members a candidate.
+- **Caveats:** these groups were clustered within the sample (81% of its proteins are singletons), so they are
+  small; the `dark` subset's whole HPC groups are the real test. And whether the gate predicts a weefam that recruits
+  and passes after the global search is not measured yet: next, run the survivors through SEARCH, the tree and the
+  build.
+
+**Looser groups (C3c):** each accepted weefam's proteins, whatever their 30% group (`--by weefam`; 4,709 groups
+tested, median 20 clusters a group). Groups overlap, so residues are summed per group, not a union.
+
+| | msa | pieces |
+| --- | ---: | ---: |
+| candidates | 3,974 | 56,405 |
+| past the gate (spanning ≥ 2 clusters) | 276 (273) | 1,739 (1,671) |
+| uncovered residues covered | 1.1% | 6.3% |
+| CPU-s | 1,193 | 2,403 |
+
+- **Pieces win where groups are loose:** 5.6× the alignment's residues at 2× its cost. A whole-protein alignment of
+  mixed architectures has few columns most members share.
+- **All pairs cost 2.3 µs each** (Opal, 50 × 50, Python's per-query loop included): 992 M pairs in 2,271 CPU-s.
+  Edges are 0.5% of pairs here, against 8% inside 30% groups.
+
+**Pseudo-alignment as a prefilter** (`--features`): which exact edges cheap k-mer rules keep, against the share of
+all pairs they pass.
+
+| rule | edges kept, 30% groups | pairs passed | edges kept, weefam groups | pairs passed |
+| --- | ---: | ---: | ---: | ---: |
+| ≥ 1 shared exact 3-mer | .966 | .497 | .968 | .414 |
+| ≥ 2 shared exact 3-mers | .894 | .225 | .896 | .136 |
+| ≥ 2 shared 3-mers on one diagonal | .845 | .127 | .845 | .046 |
+| ≥ 3 shared 4-mers, reduced alphabet (Murphy 10) | .903 | .265 | .917 | .185 |
+| ≥ 2 reduced 4-mers on one diagonal | .920 | .264 | .930 | .181 |
+
+- **A constant factor, not a new scaling.** The rate at which random 50-residue pieces share words is fixed by the
+  piece length, so a filter passes a fixed share of pairs: 5–20× fewer alignments at 85–93% of edges. The group
+  constraint is what scales; the filter makes each group cheaper.
+- **Lost edges cost less than they seem** if the component survives through other edges; candidates lost is the
+  measure, not measured yet.
+- **The two-hit diagonal rule is MMseqs2's prefilter** (with similar, not only exact, k-mers), so for groups too big
+  for all pairs, MMseqs2 rather than a new pseudo-aligner.
+
+**Candidates lost to a prefilter** (`--prefilter`: an edge needs the SW score and the rule; 789 weefam groups):
+none are lost; the yield rises. No filter: 272 past the gate, 5.9% of uncovered residues; d3 ≥ 2: 321, 6.5%; r4 ≥ 3:
+298, 6.2%; s3 ≥ 2: 297, 6.2%. Fewer edges split components that had chained unrelated regions together, so
+connected components over-merge: a stricter linkage (two edges, or average linkage on the pieces) is worth trying.
+
+**Past the gate, then the whole pipeline** (`explore/propose_global.py`: `weefams-local` on the 1 M proteins with
+covered residues as X, the gated candidates as initial profiles; `search-confident`'s SEARCH):
+
+| | 30% groups, msa | 30% groups, pieces | weefam groups, pieces |
+| --- | ---: | ---: | ---: |
+| candidates | 344 | 344 | 1,739 |
+| giving ≥ 1 weefam | 96% | 96% | 86% |
+| weefams (median self-recall) | 694 (0.95) | 669 (0.95) | 914 (0.88) |
+| uncovered residues covered (of all 131 M) | 1.43 M | 1.35 M | 1.15 M |
+| of those, outside the candidates' own groups | 71% | 70% | 47% |
+| median members a weefam, share outside its groups | 43, 0.63 | 43, 0.61 | 27, 0.40 |
+
+- **The gate's passes hold up:** 86–96% of them make weefams that pass self-recall against every protein. Its
+  misses are not measured: running the failed candidates the same way would show what the gate drops.
+- **Recruitment is most of the gain:** 70% of the residues the 30% groups' weefams cover are in other groups' proteins.
+- **The levels add:** msa and pieces in 30% groups 1.76 M together (1.02 M shared); the weefam groups' 1.15 M
+  overlaps them by 0.31 M. All three about 2.6 M, 2% of the uncovered residues, from groups of the 1 M sample (small;
+  the HPC's groups are the real test).
+- **Cost:** each global run took 19–30 s on 6 threads, next to 34 s (30% groups) and 7 min (weefam groups) of
+  proposing.
+
+**What the gate drops** (`--save-hmm failed`: testable candidates under the gate's recall, through the same run):
+
+| | 30% groups, msa | 30% groups, pieces | weefam groups, pieces (1,000 groups) |
+| --- | ---: | ---: | ---: |
+| failed candidates | 986 | 1,044 | 628 |
+| giving ≥ 1 weefam (passed candidates: above) | 84% (96%) | 89% (96%) | 67% (86%) |
+| weefams (median self-recall) | 1,511 (0.96) | 1,513 (0.96) | 373 (0.86) |
+| uncovered residues covered | 3.03 M | 2.91 M | 0.67 M |
+
+- **In 30% groups the gate drops more than it keeps:** its failures cover twice the residues its passes do, and
+  their weefams pass self-recall as often. With 5–12 training members and a handful of held-out fragments, the
+  held-out recall at a 10⁹ cut says more about the group's size than the region. The whole-pipeline test, with the
+  recruited members, decides better.
+- **In weefam groups it separates somewhat** (67% against 86%), but its failures still add a sixth of what its
+  passes cover.
+- **So the gate as built is too strict to drop candidates outright.** Either let every testable candidate through to
+  the global search and the build's own test (what the global runs cost here is seconds), or gate on something
+  that doesn't need many members: decoy scores, information per column, or low-complexity and disorder masks.
+
+**Stricter linkage** (the same 789 weefam groups; the gate's passes, so read it against the gate's caveat above):
+
+| linkage | past the gate | uncovered residues covered |
+| --- | ---: | ---: |
+| connected components, E ≤ 1 | 272 | 5.9% |
+| edges 5 bits over E ≤ 1 | 391 | **7.2%** |
+| edges 10 bits over | 396 | 6.5% |
+| two edges a protein pair | 314 | 7.0% |
+| two edges a pair, and d3 ≥ 2 | 327 | 6.9% |
+| d3 ≥ 2 alone | 321 | 6.5% |
+
+5 bits over E ≤ 1 gives a fifth more than plain components; tighter thresholds start splitting real regions.
+
+**No rejection, edges 5 bits over** (`--save-hmm all`, every testable candidate through the whole pipeline;
+`explore/propose_lite.py`):
+
+| | 30% groups, msa | 30% groups, pieces | weefam groups, pieces |
+| --- | ---: | ---: | ---: |
+| testable candidates (groups) | 1,330 (1,432) | 1,460 (1,432) | 5,460 (4,709) |
+| feeding an accepted weefam | 87% | 91% | 80% |
+| weefams | 2,129 | 2,177 | 2,275 |
+| uncovered residues covered | 4.24 M | 4.13 M | 2.08 M |
+| candidates a group: median (p90, max) | 1 (1, 3) | 1 (2, 4) | 0 (3, 17) |
+| per 100 members with an uncovered segment | 5.9 | 6.5 | 1.8 |
+| columns (per 1,000 uncovered residues of their groups) | 94 k (15) | 93 k (15) | 317 k (5.4) |
+
+- **Three times the gated runs' coverage** (4.1–4.2 M against 1.35–1.43 M in 30% groups). All three runs together:
+  5.93 M residues, 4.5% of the 132 M uncovered (pieces in both kinds of group: 5.39 M).
+- **The reference set doesn't grow much without rejection.** About one candidate a group, 70 columns each. The
+  ladder's own initial profile for a 30% group is the whole cluster's profile, median 336 columns (rung 1: 691
+  profiles, 232 k columns). SEARCH's cost goes with columns, so a group's candidates cost about a fifth of its rung
+  profile.
+- **Little to save by rejecting:** 9–20% of candidates feed no weefam, the most any gate could drop. No in-group
+  signal finds them on these groups (a median of 7 held-out members a candidate):
+
+  | rule (weefam groups) | candidates kept | coverage kept |
+  | --- | ---: | ---: |
+  | the gate (fragment recall ≥ 0.5) | 0.47 | 0.69 |
+  | region recall > 0 | 0.71 | 0.92 |
+  | reject region recall 0 only with ≥ 5 held out | 0.87 | 0.96 |
+  | reject region recall 0 only with ≥ 10 held out | 0.96 | 0.98 |
+  | members ≥ 10 | 0.76 | 0.94 |
+
+  In 30% groups every rule that drops more than a tenth of the candidates loses more than a tenth of the coverage.
+  Decoys (reversed regions) never reached a cut, and information per column is fixed by the build's weighting
+  (`ERE`), so neither separates.
+- **Lite rejection, then:** reject only where the group gives the test enough evidence (region recall 0 with ≥ 10
+  held-out members). It bites rarely on the sample's small groups; the HPC's groups are larger, so measure its
+  reach on the `dark` subset before relying on it.
+
 ## Open questions
 
 - **COVER:** a protein half covered by one rung leaves its other half to no later rung. 0.5 is a first setting; the
