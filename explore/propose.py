@@ -15,6 +15,7 @@ weefams.chain.npz), a stand-in for those weefams' own hits.
 """
 import argparse
 import glob
+import io
 import math
 import multiprocessing as mp
 import sys
@@ -64,6 +65,10 @@ def gate(cands, seqs, ids):
             e = hmm.evalue_parameters
             rec = float((sc >= wf.e_cut(e.f_lambda, e.f_tau, z=wf.Z_CUT)).mean())
             row.update(M=hmm.M, recall=rec, passed=rec >= wf.SELF_MIN)
+            if row["passed"] and G.get("save_hmm"):
+                buf = io.BytesIO()
+                hmm.write(buf)
+                row["hmm"] = buf.getvalue()
         out.append(row)
     return out
 
@@ -119,6 +124,8 @@ def by_pieces(seqs, cov):
         bits = (LAM * sc - math.log(K)) / math.log(2)
         other = (np.arange(len(pc)) > q) & (prot != i)
         hit = np.flatnonzero((bits >= thr) & other)
+        if G.get("prefilter"):  # the edge only if the pair also passes the k-mer rule (a prefilter before the SW)
+            hit = np.array([t for t in hit if rule_ok(pc, seqs, q, t, G["prefilter"])], np.int64)
         for t in hit:
             parent[find(t)] = find(q)
         n_pos += len(hit)
@@ -144,6 +151,25 @@ def by_pieces(seqs, cov):
                 mem.append([i, a + 1, b])
         cands.append([tuple(m) for m in mem])
     return cands, len(pc)
+
+
+def rule_ok(pc, seqs, q, t, rule):
+    f = {}
+    for name, k, red in (("3", 3, False), ("4r", 4, True)):
+        x, y = ({}, {})
+        for d, (i, a, b) in ((x, pc[q]), (y, pc[t])):
+            s = seqs[i][a:b].translate(RED) if red else seqs[i][a:b]
+            for j in range(len(s) - k + 1):
+                d.setdefault(s[j:j + k], []).append(j)
+        shared = x.keys() & y.keys()
+        diag = {}
+        for m in shared:
+            for i in x[m]:
+                for j in y[m]:
+                    diag[i - j] = diag.get(i - j, 0) + 1
+        f["s" + name], f["d" + name] = len(shared), max(diag.values(), default=0)
+    key, v = rule.split(">=")
+    return f[{"s3": "s3", "d3": "d3", "r4": "s4r", "d4r": "d4r"}[key]] >= int(v)
 
 
 RED = str.maketrans("LVIMCAGSTPFYWEDNQKRH", "LLLLCAGSSPFFFEEEEKKH")  # Murphy's 10-letter alphabet
@@ -222,10 +248,10 @@ def one(group):
     if len(keep) >= 2 * wf.MIN_TRAIN:
         seqs, cov, gids = [seqs[k] for k in keep], [cov[k] for k in keep], [gids[k] for k in keep]
         t = time.process_time()
-        ra = gate(by_msa(seqs, cov), seqs, gids)
+        ra = gate(by_msa(seqs, cov), seqs, gids) if "msa" in G["methods"] else []
         out["t_msa"] = time.process_time() - t
         t = time.process_time()
-        cb, npc = by_pieces(seqs, cov)
+        cb, npc = by_pieces(seqs, cov) if "pieces" in G["methods"] else ([], 0)
         out["t_pieces_align"] = time.process_time() - t
         rb = gate(cb, seqs, gids)
         out["t_pieces"] = time.process_time() - t
@@ -270,6 +296,17 @@ def main(a):
             cl[gid[m]] = len(groups) - 1
     G["cl"] = cl
     G["features"] = a.features
+    G.update(methods=a.methods.split(","), prefilter=a.prefilter, save_hmm=a.save_hmm)
+    if a.masked:  # the proteins with covered residues as X: what a later stage's SEARCH sees
+        with open(a.masked, "w") as f:
+            for g, (n, s) in enumerate(zip(names, seqs)):
+                x, y = np.searchsorted(occ[:, 0], [g, g + 1])
+                if x < y:
+                    c = np.frombuffer(s.encode(), np.uint8).copy()
+                    for lo, hi in occ[x:y, 1:]:
+                        c[lo - 1:hi] = ord("X")
+                    s = c.tobytes().decode()
+                f.write(f">{n}\n{s}\n")
     if a.by == "weefam":  # C3c: the proteins a weefam occurs in, whatever their 30% group
         wee_of = dict(zip(z["window"].tolist(), z["win_wee"].tolist()))
         by = {}
@@ -291,6 +328,7 @@ def main(a):
              "new_msa", "new_pieces", "new_both",
              "t_msa", "t_pieces_align", "t_pieces"]
     ccols = ["rep", "method", "members", "clusters", "train", "test", "M", "recall", "passed"]
+    hfs = {m: open(out / f"passed_{m}.hmm", "wb") for m in G["methods"]} if a.save_hmm else {}
     with mp.get_context("fork").Pool(a.procs) as pool, open(out / "groups.tsv", "w") as fg, \
             open(out / "candidates.tsv", "w") as fc:
         fg.write("\t".join(gcols) + "\n")
@@ -299,6 +337,9 @@ def main(a):
             fg.write("\t".join(",".join(f"{x:.4g}" for x in v) if isinstance(v := g.get(c, ""), tuple) else str(v)
                                 for c in gcols) + "\n")
             fc.writelines("\t".join(str(r[c]) for c in ccols) + "\n" for r in rows)
+            for k, r in enumerate(rows):
+                if "hmm" in r:  # a name of its own: method, group, candidate
+                    hfs[r["method"]].write(r["hmm"].replace(b"NAME  m\n", f"NAME  {r['method']}_{r['rep']}_{k}\n".encode(), 1))
             if n % 100 == 0:
                 print(f"{n:,} groups", flush=True)
 
@@ -328,6 +369,10 @@ if __name__ == "__main__":
                     help="pseudo-alignment test: about this many random non-edge pairs per piece-query sample")
     ap.add_argument("--groups", type=int, default=0, help="this many groups, spread over the sizes (0: all)")
     ap.add_argument("--procs", type=int, default=6)
+    ap.add_argument("--methods", default="msa,pieces")
+    ap.add_argument("--prefilter", help="a k-mer rule a piece pair must also pass to be an edge, e.g. d3>=2")
+    ap.add_argument("--save-hmm", action="store_true", help="passed_<method>.hmm: the candidates past the gate")
+    ap.add_argument("--masked", help="write the proteins here, covered residues as X")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     selftest() if a.selftest else main(a)

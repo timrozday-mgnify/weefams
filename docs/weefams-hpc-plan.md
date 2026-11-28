@@ -261,6 +261,32 @@ all pairs they pass.
 - **The two-hit diagonal rule is MMseqs2's prefilter** (with similar, not only exact, k-mers), so for groups too big
   for all pairs, MMseqs2 rather than a new pseudo-aligner.
 
+**Candidates lost to a prefilter** (`--prefilter`: an edge needs the SW score and the rule; 789 weefam groups):
+none are lost; the yield rises. No filter: 272 past the gate, 5.9% of uncovered residues; d3 ≥ 2: 321, 6.5%; r4 ≥ 3:
+298, 6.2%; s3 ≥ 2: 297, 6.2%. Fewer edges split components that had chained unrelated regions together, so
+connected components over-merge: a stricter linkage (two edges, or average linkage on the pieces) is worth trying.
+
+**Past the gate, then the whole pipeline** (`explore/propose_global.py`: `weefams-local` on the 1 M proteins with
+covered residues as X, the gated candidates as initial profiles; `search-confident`'s SEARCH):
+
+| | 30% groups, msa | 30% groups, pieces | weefam groups, pieces |
+| --- | ---: | ---: | ---: |
+| candidates | 344 | 344 | 1,739 |
+| giving ≥ 1 weefam | 96% | 96% | 86% |
+| weefams (median self-recall) | 694 (0.95) | 669 (0.95) | 914 (0.88) |
+| uncovered residues covered (of all 131 M) | 1.43 M | 1.35 M | 1.15 M |
+| of those, outside the candidates' own groups | 71% | 70% | 47% |
+| median members a weefam, share outside its groups | 43, 0.63 | 43, 0.61 | 27, 0.40 |
+
+- **The gate's passes hold up:** 86–96% of them make weefams that pass self-recall against every protein. Its
+  misses are not measured: running the failed candidates the same way would show what the gate drops.
+- **Recruitment is most of the gain:** 70% of the residues the 30% groups' weefams cover are in other groups' proteins.
+- **The levels add:** msa and pieces in 30% groups 1.76 M together (1.02 M shared); the weefam groups' 1.15 M
+  overlaps them by 0.31 M. All three about 2.6 M, 2% of the uncovered residues, from groups of the 1 M sample (small;
+  the HPC's groups are the real test).
+- **Cost:** each global run took 19–30 s on 6 threads, next to 34 s (30% groups) and 7 min (weefam groups) of
+  proposing.
+
 ## Open questions
 
 - **COVER:** a protein half covered by one rung leaves its other half to no later rung. 0.5 is a first setting; the
