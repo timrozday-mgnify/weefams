@@ -13,34 +13,20 @@ include { SPLIT_PROFILES; SEARCH } from './round.nf'
 
 // --search_mode: kfpfam's recall mode for the search: r99 (the user's choice, 2026-11-28), or r999 (twice the
 //   candidates and three times the join, but 0.06% of weak hits lost against r99's 1.2%)
-// --confident: obvious hits skip HMMER (kfpfam's confident mode, cuts from DECOYS); false: HMMER on every candidate
+// --viterbi: kfpfam's Viterbi calls the clear pairs, HMMER the rest; false: HMMER on every candidate
 params.search_mode = 'r99'
-params.confident = true
-
-// confident mode's decoys: the first million proteins (shards in order) reversed, every chunk's cuts from the same set
-process DECOYS {
-    label 'process_single'
-    input:
-    path faa
-    path proteins_json
-    output:
-    path "decoys.faa"
-    script:
-    "${params.python} ${params.stages} decoys --dir . --out ."
-}
+params.viterbi = true
 
 process PREP_CHUNK {
     tag "$hmm.baseName"
     label 'process_single'
     input:
     path hmm
-    path decoys
-    path proteins_json
     output:
     tuple path(hmm), path("${hmm.baseName}.tidx"), path("kprep_*"), emit: index
     script:
-    def conf = decoys.name == 'NO_FILE' ? '' : "--decoys ${decoys} --proteins-json ${proteins_json}"
-    "${stage(task.cpus, "prep-chunk --chunk ${hmm} --mode ${params.search_mode} ${conf} --out .")}"
+    def vit = params.viterbi ? '' : '--no-viterbi'
+    "${stage(task.cpus, "prep-chunk --chunk ${hmm} --mode ${params.search_mode} ${vit} --out .")}"
 }
 
 // one task per input file (--proteins may be a glob: a release's files, or a previous rung's results/shards/*.faa)
@@ -231,8 +217,7 @@ workflow {
         initial = channel.fromPath(params.profiles, checkIfExists: true)
     }
     SPLIT_PROFILES(0, initial.collect(), none)
-    decoys = params.confident ? DECOYS(ch_shards.map { _s, f -> f }.collect(), pj).first() : channel.value(none)
-    PREP_CHUNK(SPLIT_PROFILES.out.chunks.flatten(), decoys, pj)
+    PREP_CHUNK(SPLIT_PROFILES.out.chunks.flatten())
     profiles_json = SPLIT_PROFILES.out.json.first()
     SEARCH(ch_shards.combine(PREP_CHUNK.out.index), pj, profiles_json, 0)
 

@@ -78,15 +78,14 @@ G = {}  # shared with forked workers
 # r99 costs about a third of r999's join and two thirds of join + HMMER, and loses 1.2% of HMMER's weak hits (domain
 # < 60 bits) against r999's 0.06% (691 initial profiles x 50,000 proteins, 2026-11-28).
 MODES = {"r999": (6.4, 17, 16.5, 23.25), "r99": (3.4, 20, 19.5, 26.25)}
-# Confident mode (kfpfam's FILTER_CONFIDENT): a pair skips HMMER when its gapped score plus twice the log2
-# match-to-match transitions under its alignment beats its profile's best decoy score (DECOYS reversed proteins) by
-# CONFIDENT_BITS plus log2(Z / DECOYS), the rise of the best random score from the decoys' size to the search's (at
-# full scale about 10.7 bits with a million decoys, 15 with 50,000).
-# 691 x 50,000 (held-out profiles): 77% of HMMER's hits skip it at precision .999; the 0.1% wrong calls are homologs
-# whose best domain is just past HMMER's cut. 1 M test, r99: join + HMMER 0.49x r999 without it, the same weefams to
-# within member Jaccard 0.8 for 87% (0.5: 99%), median self-recall 0.903 against 0.900.
-CONFIDENT_BITS = float(os.environ.get("CONFIDENT_BITS", 30))
-DECOYS = 1_000_000
+# The Viterbi call (kfpfam's FILTER_VITERBI and FILTER_VITERBI_CAL): every candidate pair gets a Plan7
+# Viterbi in the band of its diagonals at the bar, scored as HMMER scores its Viterbi path (local entry, length model)
+# and given an E-value by the profile's own Viterbi calibration over Z, in the filter. Under HMMER's cut (E) by
+# VIT_MARGIN orders a hit, its windows from the path; above it by as much, dropped; HMMER for the rest. 691 x 50,000, r99, 10^2: 90.5% of hits without HMMER at
+# precision .996 (with confident mode, since removed: the Viterbi alone makes the same calls,
+# 1 M test shard 0 x chunk 0), 0.4% of hits lost, HMMER on 9% of the candidates; the windows of these
+# hits from the path, 89% HMMER's (94% of the shared ones' ends within 5 residues).
+VIT_MARGIN = float(os.environ.get("VIT_MARGIN", 2))
 
 
 def filter_env(threads, mode=None):
@@ -96,8 +95,7 @@ def filter_env(threads, mode=None):
 
 
 def kfpfam_index(kp, hmms, tidx, theta=THETA):
-    """kfpfam's prep (kp/) and tiled index (tidx) of hmms, a T per profile as r999 has it (r99: theta 3.4), and the
-    profiles' log2 match-to-match transitions (tmm.f32, for confident mode)."""
+    """kfpfam's prep (kp/) and tiled index (tidx) of hmms, a T per profile as r999 has it (r99: theta 3.4),."""
     kp, tidx = Path(kp), Path(tidx)
     kp.mkdir(parents=True, exist_ok=True)
     lo = np.vstack([np.log2(np.asarray(h.match_emissions)[1:, :20] / Q) for h in hmms])
@@ -105,9 +103,11 @@ def kfpfam_index(kp, hmms, tidx, theta=THETA):
     np.array(np.r_[0, np.cumsum([h.M for h in hmms])], np.uint32).tofile(kp / "offs.u32")
     names = [f"p{i}" for i in range(len(hmms))]  # `filter seeds` keys the thresholds by these
     (kp / "accs.txt").write_text("".join(f"{n}\n" for n in names))
-    tmm = np.concatenate([np.asarray(h.transition_probabilities)[1:h.M + 1, 0] for h in hmms])  # node k's M -> M
+    tr = np.vstack([np.asarray(h.transition_probabilities)[1:h.M + 1] for h in hmms])  # node k's transitions out
     with np.errstate(divide="ignore"):
-        np.maximum(np.log2(tmm), -100).astype(np.float32).tofile(kp / "tmm.f32")
+        tr = np.maximum(np.log2(tr), -100).astype(np.float32)
+    tr.tofile(kp / "trans7.f32")  # all seven, HMMER's order, for the Viterbi (FILTER_VITERBI)
+    (kp / "vcal.txt").write_text("".join(f"{h.evalue_parameters.v_mu} {h.evalue_parameters.v_lambda}\n" for h in hmms))
     (kp / "ga.tsv").write_text("".join(f"{n}\t{THETA_BITS}\t{THETA_BITS}\n" for n in names))
     table, tfile, idx = kp / "seeds.f32", kp / "T.txt", tidx.with_suffix(".idx")
     subprocess.run([str(FILTER), "seeds", str(kp), str(kp / "ga.tsv"), str(table), SHAPE], check=True, capture_output=True)

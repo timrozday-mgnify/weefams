@@ -222,25 +222,9 @@ def split_profiles(a):
     print(f"round {a.round}: {len(hmms)} profiles in {a.chunks} chunks, windows {prev['window_end']}..{wid}")
 
 
-def decoys(a):
-    """The confident mode's decoys: the first sp.DECOYS proteins, shards in order, reversed (a fixed set: every chunk's
-    cuts come from the same proteins)."""
-    n = 0
-    with open(Path(a.out) / "decoys.faa", "w") as f:
-        for sh in json.load(open(Path(a.dir) / "proteins.json"))["shards"]:
-            for name, seq in read_fasta(Path(a.dir) / sh["path"]):
-                f.write(f">rev_{name[1:].split(None, 1)[0]}\n{seq[::-1]}\n")
-                n += 1
-                if n == sp.DECOYS:
-                    print(f"decoys: {n:,} reversed proteins")
-                    return
-    print(f"decoys: {n:,} reversed proteins (every protein)")
-
-
 def prep_chunk(a):
-    """The chunk's index in a.mode (mode.json beside it, so search uses the mode's bars); with --decoys, confident mode's
-    cuts (kprep/confident.txt): per profile its best decoy score (gapped + 2 x the transitions under the alignment, at
-    least 0) + CONFIDENT_BITS + log2(Z / decoys), Z the proteins searched."""
+    """The chunk's index in a.mode, and mode.json beside it so search uses the mode's bars and, unless --no-viterbi,
+    kfpfam's Viterbi call."""
     path = Path(a.chunk)
     tag = path.stem.replace("chunk_", "")
     with pyhmmer.plan7.HMMFile(path) as f:
@@ -248,37 +232,40 @@ def prep_chunk(a):
     kp, tidx = Path(a.out) / f"kprep_{tag}", Path(a.out) / f"chunk_{tag}.tidx"
     theta, bar, gate, _ = sp.MODES[a.mode]
     sp.kfpfam_index(kp, hmms, tidx, theta=theta)
-    json.dump({"mode": a.mode}, open(kp / "mode.json", "w"))
-    if not a.decoys:
-        return
-    open(kp / "all.txt", "w").write("-inf\n" * len(hmms))
-    out = Path(a.out) / f"decoys_{tag}.tsv"
-    env = dict(sp.filter_env(PROCS, a.mode), FILTER_CONFIDENT=str(kp / "all.txt"), FILTER_TMM=str(kp / "tmm.f32"))
-    subprocess.run([str(sp.FILTER), "join", str(kp), str(tidx), str(bar), str(gate), str(sp.BLOCK), a.decoys, str(out)],
-                   check=True, capture_output=True, env=env)
-    ceil = np.zeros(len(hmms))
-    n_dec = sum(1 for ln in open(a.decoys) if ln[0] == ">")
-    for ln in open(out):
-        f = ln.split("\t")
-        ceil[int(f[1])] = max(ceil[int(f[1])], float(f[5]))
-    out.unlink()
-    (kp / "all.txt").unlink()
-    z = json.load(open(a.proteins_json))["total"]
-    cut = ceil + sp.CONFIDENT_BITS + max(0.0, np.log2(z / max(n_dec, 1)))
-    np.savetxt(kp / "confident.txt", cut, fmt="%.2f")
-    print(f"prep {tag}: {a.mode}, confident cuts from {n_dec:,} decoys: median {np.median(cut):.1f} bits "
-          f"(decoy ceiling median {np.median(ceil):.1f}, Z {z:,})")
+    json.dump({"mode": a.mode, "viterbi": a.viterbi}, open(kp / "mode.json", "w"))
 
 
-def diag_windows(M, lo, hi, d, plen):
-    """A confident pair's window occurrences from the filter's alignment: residues lo..hi (1-based) on diagonal d
-    (column = residue + d, 0-based), so columns lo + d .. hi + d (1-based). A window occurs when the alignment spans
-    as many of its columns as segtree.need asks of an HMMER hit. Returns (window, first, last residue)."""
-    wl, wh = sp.windows_arr(M)
-    c0, c1 = lo + d, hi + d
-    span = np.minimum(wh, c1) - np.maximum(wl, c0) + 1
-    j = np.flatnonzero((span > 0) & (span >= st.need(wh - wl + 1, plen)))
-    return j, np.maximum(wl[j], c0) - d, np.minimum(wh[j], c1) - d
+def path_windows(called, lengths, plens):
+    """Window occurrences from the Viterbi's paths, as segpipe.hit_windows takes them from an HMMER alignment.
+    called: (profile, path as "column,residue,length;..." runs, 0-based) a pair, plens its proteins' lengths.
+    All pairs at once: pair k's columns are offset by k << 20, so one searchsorted serves every pair.
+    Returns (pair, window, first, last residue), residues 1-based."""
+    keep = [k for k, (_, path) in enumerate(called) if path]
+    if not keep:
+        return (np.zeros(0, np.int64),) * 4
+    nr = np.array([called[k][1].count(";") + 1 for k in keep])
+    runs = np.array(";".join(called[k][1] for k in keep).replace(";", ",").split(","), np.int64).reshape(-1, 3)
+    pair = np.repeat(np.arange(len(keep)), nr)
+    gs = (pair << 20) + runs[:, 0] + 1  # a run's first and last match column, 1-based, offset by its pair
+    ge = gs + runs[:, 2] - 1
+    end = np.cumsum(nr)
+    first, last = gs[end - nr] - (np.arange(len(keep)) << 20), ge[end - 1] - (np.arange(len(keep)) << 20)
+    wins = {}
+    for M in {lengths[called[k][0]] for k in keep}:
+        wins[M] = sp.windows_arr(M)
+    nw = np.array([len(wins[lengths[called[k][0]]][0]) for k in keep])
+    wl = np.concatenate([wins[lengths[called[k][0]]][0] for k in keep]).astype(np.int64)
+    wh = np.concatenate([wins[lengths[called[k][0]]][1] for k in keep]).astype(np.int64)
+    pk = np.repeat(np.arange(len(keep)), nw)
+    widx = np.arange(len(pk)) - np.repeat(np.cumsum(nw) - nw, nw)
+    a = np.searchsorted(ge, (pk << 20) + wl)  # first run reaching the window
+    b = np.searchsorted(gs, (pk << 20) + wh, "right") - 1  # last run starting in it
+    fc = np.maximum(gs[np.minimum(a, len(gs) - 1)], (pk << 20) + wl)
+    lc = np.minimum(ge[np.maximum(b, 0)], (pk << 20) + wh)
+    span = np.minimum(wh, last[pk]) - np.maximum(wl, first[pk]) + 1
+    ok = (a < len(gs)) & (b >= 0) & (fc <= lc) & (span >= st.need(wh - wl + 1, np.asarray(plens)[keep][pk]))
+    a, b, fc, lc, pk = a[ok], b[ok], fc[ok], lc[ok], pk[ok]
+    return (np.asarray(keep)[pk], widx[ok], runs[a, 1] + fc - gs[a] + 1, runs[b, 1] + lc - gs[b] + 1)
 
 
 def search(a):
@@ -310,25 +297,29 @@ def search(a):
     mode = json.load(open(kp / "mode.json"))["mode"] if (kp / "mode.json").exists() else None
     _, bar, gate, _ = sp.MODES[mode] if mode else (None, sp.BAR, sp.GATE, None)
     env = sp.filter_env(PROCS, mode)
-    confident = (kp / "confident.txt").exists()
-    if confident:  # obvious hits skip HMMER (kfpfam's confident mode; prep-chunk --decoys set the cuts)
-        env.update(FILTER_CONFIDENT=str(kp / "confident.txt"), FILTER_TMM=str(kp / "tmm.f32"))
+    viterbi = mode is not None and json.load(open(kp / "mode.json")).get("viterbi", False)
+    if viterbi:  # pairs called by kfpfam's Viterbi where it is clear (VIT_MARGIN orders from HMMER's cut), HMMER the rest
+        env.update(FILTER_VITERBI=str(kp / "trans7.f32"), FILTER_VITERBI_CAL=str(kp / "vcal.txt"),
+                   FILTER_VITERBI_Z=str(prot["total"]), FILTER_VITERBI_E=str(sp.E), FILTER_VITERBI_MARGIN=str(sp.VIT_MARGIN))
+    t_f = time.time()
     joined = subprocess.run([str(sp.FILTER), "join", str(kp), str(d / f"chunk_{tag}.tidx"), str(bar),
                              str(gate), str(sp.BLOCK), str(faa), str(pairs)], check=True, capture_output=True,
                             text=True, env=env)
     # candidates as one int64 key a pair (profile << 32 | protein's index in the shard), not Python sets (~70 bytes a
     # member); then no shard-wide dict and a frozen heap, so that 16 forked workers don't each copy the parent's objects
     from array import array
+    t_f = time.time() - t_f
     keys = array("q")
-    sure = array("q")  # confident pairs: profile, protein's index, first and last residue, diagonal
+    called, n_drop = [], 0  # the Viterbi's hits: profile, protein's index, path
     for ln in open(pairs):
-        f = ln.split("\t")
-        if confident and f[4] == "1":
-            sure.extend((int(f[1]), local[f[0]], int(f[6]), int(f[7]), int(f[8])))
+        f = ln.rstrip("\n").split("\t")  # name, profile, d, gapped[, Viterbi score, first, last, path, call]
+        if viterbi and f[8] == "1":
+            called.append((int(f[1]), local[f[0]], f[7]))
+        elif viterbi and f[8] == "-1":
+            n_drop += 1
         else:
             keys.append(int(f[1]) << 32 | local[f[0]])
     pairs.unlink()
-    sure = np.frombuffer(sure, np.int64).reshape(-1, 5)
     del local
     keys = np.unique(np.frombuffer(keys, np.int64))
     n_cand = len(keys)
@@ -356,23 +347,29 @@ def search(a):
                 r = r.copy()
                 r[:, 0] += wbase[pi]
                 rows.append(r)
+    t_pool = time.time() - t1
+    tw = time.time()
     soff = sp.G["soff"]
     lengths = [h.M for h in hmms]
-    for pi, i, lo, hi, dg in sure.tolist():  # confident pairs: windows from the filter's alignment
-        j, f0, f1 = diag_windows(lengths[pi], lo, hi, dg, int(soff[i + 1] - soff[i]))
-        if len(j):
-            rows.append(np.c_[wbase[pi] + j, np.full(len(j), sh["offset"] + i), f0, f1].astype(np.int64))
-    hits += len(sure)
+    if called:  # Viterbi calls: windows from its paths
+        pi, ii = np.array([c[0] for c in called]), np.array([c[1] for c in called])
+        k, j, f0, f1 = path_windows([(c[0], c[2]) for c in called], lengths, soff[ii + 1] - soff[ii])
+        rows.append(np.stack([wbase[pi[k]] + j, sh["offset"] + ii[k], f0, f1], 1).astype(np.int64))
+    hits += len(called)
+    t_windows = time.time() - tw
     occ = np.concatenate(rows) if rows else np.zeros((0, 4), np.int64)
     save_occ(d / f"occ_{tag}_{a.shard}.npz", occ)
     keep = h53(occ[:, 1]) < np.uint64(int(sp.FRAC * 2 ** 53))
     save_occ(d / f"occs_{tag}_{a.shard}.npz", occ[keep])  # with residue ranges: the vertical tree needs them
-    json.dump({"candidates": n_cand + len(sure), "to_hmmer": n_cand, "confident": len(sure), "mode": mode or "r999",
+    json.dump({"candidates": n_cand + len(called) + n_drop, "to_hmmer": n_cand,
+               "viterbi_called": len(called), "viterbi_dropped": n_drop, "mode": mode or "r999",
+               "t_filter": t_f, "t_hmmer_pool": t_pool, "t_windows": t_windows,
                "hits": hits, "occurrences": len(occ), "t_join": t1 - t0,
                "t_hmmer": time.time() - t1, "filter": joined.stderr.splitlines()[-1]},
               open(d / f"search_{tag}_{a.shard}.json", "w"))
-    print(f"search r{a.round} c{a.chunk} s{a.shard}: {n_cand + len(sure):,} candidates ({len(sure):,} confident, "
-          f"{n_cand:,} to HMMER), {hits:,} hits, {len(occ):,} occurrences")
+    print(f"search r{a.round} c{a.chunk} s{a.shard}: {n_cand + len(called) + n_drop:,} candidates "
+          f"({len(called):,} called and {n_drop:,} dropped by the Viterbi, {n_cand:,} to HMMER), "
+          f"{hits:,} hits, {len(occ):,} occurrences")
 
 
 def window_profiles(d, upto):
@@ -687,12 +684,8 @@ def weefams_local(a):
         subprocess.run(me + [str(x) for x in args], check=True, env=env)
     run("shard-proteins", "--proteins", a.proteins, "--shards", a.shards, "--out", d)
     run("split-profiles", "--hmms", sp.PROFILES, "--chunks", a.chunks, "--round", 0, "--out", d)
-    conf = []
-    if a.confident:
-        run("decoys", "--dir", d, "--out", d)
-        conf = ["--decoys", d / "decoys.faa", "--proteins-json", d / "proteins.json"]
     for c in range(a.chunks):
-        run("prep-chunk", "--chunk", d / f"chunk_0_{c}.hmm", "--mode", a.mode, *conf, "--out", d)
+        run("prep-chunk", "--chunk", d / f"chunk_0_{c}.hmm", "--mode", a.mode, *([] if a.viterbi else ["--no-viterbi"]), "--out", d)
         for s in range(a.shards):
             run("search", "--shard", s, "--chunk", c, "--round", 0, "--dir", d)
     run("vtree", "--dir", d)
@@ -963,11 +956,7 @@ def main():
     p = sub.add_parser("prep-chunk")
     p.add_argument("--chunk", required=True)
     p.add_argument("--mode", choices=sorted(sp.MODES), default="r99", help="kfpfam's recall mode")
-    p.add_argument("--decoys", help="decoys.faa (the stage decoys'): confident mode's cuts, so obvious hits skip HMMER")
-    p.add_argument("--proteins-json", help="proteins.json, for Z (with --decoys)")
-    p.add_argument("--out", required=True)
-    p = sub.add_parser("decoys")
-    p.add_argument("--dir", required=True)
+    p.add_argument("--no-viterbi", dest="viterbi", action="store_false", help="HMMER on every candidate")
     p.add_argument("--out", required=True)
     for name in ("search", "extract"):
         p = sub.add_parser(name)
@@ -1011,13 +1000,13 @@ def main():
     p.add_argument("--frac", type=float, default=1.0, help="SEG_FRAC: protein sample of the vertical tree")
     p.add_argument("--proteins", default=str(sp.PROTEINS))
     p.add_argument("--mode", choices=sorted(sp.MODES), default="r99")
-    p.add_argument("--no-confident", dest="confident", action="store_false", help="HMMER on every candidate")
+    p.add_argument("--no-viterbi", dest="viterbi", action="store_false", help="HMMER on every candidate")
     p.add_argument("--shards", type=int, default=4)
     p.add_argument("--chunks", type=int, default=2)
     p.add_argument("--batches", type=int, default=2)
     a = ap.parse_args()
     {"vtree": vtree, "wextract": wextract, "wbuild": wbuild, "wcollect": wcollect, "weefams-local": weefams_local,
-     "shard-proteins": shard_proteins, "shard-index": shard_index, "split-profiles": split_profiles, "prep-chunk": prep_chunk, "decoys": decoys, "search": search,
+     "shard-proteins": shard_proteins, "shard-index": shard_index, "split-profiles": split_profiles, "prep-chunk": prep_chunk, "search": search,
      "reconcile": reconcile, "extract": extract, "build": build, "local": local,
      "profile-clusters": profile_clusters, "profile-extract": profile_extract, "profile-build": profile_build,
      "covered": covered, "exclude": exclude}[a.cmd](a)
