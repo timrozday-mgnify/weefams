@@ -26,7 +26,11 @@ set -euo pipefail
 sif=../weefams_0.9.sif
 [[ -f $sif ]] || { echo "no $sif: run 00-container first" >&2; exit 1; }
 bin=$(command -v apptainer || command -v singularity)
-"$bin" exec "$sif" python /opt/mgx/phase4/subset.py --release "$(realpath "$RELEASE")" --clusters "$(realpath "$CLUSTERS")" \
+# the container sees only $HOME, $PWD and /tmp unless bound: bind the file systems the inputs live on (the top
+# directory of each, e.g. /gpfs, so symlinks within it resolve too)
+binds=()
+for p in "$(realpath "$RELEASE")" "$(realpath "$CLUSTERS")"; do t=/$(cut -d/ -f2 <<< "$p"); [[ " ${binds[*]-} " == *" $t "* ]] || binds+=(-B "$t"); done
+"$bin" exec "${binds[@]}" "$sif" python /opt/mgx/phase4/subset.py --release "$(realpath "$RELEASE")" --clusters "$(realpath "$CLUSTERS")" \
     --out "${OUT:-out}" --families "${FAMILIES:-200}" --min-groups "${MIN_GROUPS:-50}" --target "${TARGET:-5000000}" \
     --min-size "${MIN_SIZE:-1}" --seed "${SEED:-1}" --threads "${SLURM_CPUS_PER_TASK:-32}" --memory 192GB
 rm -rf "${OUT:-out}/duckdb_tmp"
