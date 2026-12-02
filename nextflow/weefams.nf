@@ -134,7 +134,9 @@ process VTREE {
     path "wnodes.npy", emit: nodes
     path "wsample.npz", emit: sample
     script:
-    "${stage(task.cpus, "vtree --dir . --hcut ${params.hcut}")}"
+    // segjoin's budget for pair counts and edges: a quarter of the task's memory
+    def budget = task.memory ? "SEGJOIN_MAX_BYTES=${task.memory.toBytes().intdiv(4)} " : ''
+    "${budget}${stage(task.cpus, "vtree --dir . --hcut ${params.hcut} --tree-k ${params.tree_k}")}"
 }
 
 process WEXTRACT {

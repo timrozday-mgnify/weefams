@@ -23,7 +23,7 @@ set -euo pipefail
 [[ -f run.sh && -f ../site.config ]] || { echo "submit from the run's directory: cd subset && sbatch run.sh" >&2; exit 1; }
 : "${RELEASE:?set RELEASE to the release directory}"
 : "${CLUSTERS:?set CLUSTERS to the 30% cluster table (representative, member)}"
-sif=../weefams_0.10.sif
+sif=../weefams_0.11.sif
 [[ -f $sif ]] || { echo "no $sif: run 00-container first" >&2; exit 1; }
 bin=$(command -v apptainer || command -v singularity)
 # Paths as given (absolute, symlinks kept: /nfs/production may resolve to /gpfs/production, which the container

@@ -28,24 +28,28 @@ _LIB = ctypes.CDLL(str(HERE / "target/release" / ("libsegjoin.dylib" if os.uname
                                                   else "libsegjoin.so")))
 _P = ctypes.c_void_p
 _LIB.sj_tree.argtypes = [ctypes.c_uint64, _P, _P, ctypes.c_uint32, ctypes.c_double, ctypes.c_float,
-                         ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, _P, _P, _P, _P]
+                         ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, _P, _P, _P, _P]
 _LIB.sj_tree.restype = ctypes.c_uint64
 _LIB.sj_tree_vertical.argtypes = [ctypes.c_uint64, _P, _P, _P, _P, _P, ctypes.c_float, ctypes.c_uint32,
-                                  ctypes.c_double, ctypes.c_float, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64,
-                                  _P, _P, _P, _P]
+                                  ctypes.c_double, ctypes.c_float, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                                  ctypes.c_uint64, _P, _P, _P, _P]
 _LIB.sj_tree_vertical.restype = ctypes.c_uint64
+_LIB.sj_window_bottom.argtypes = [ctypes.c_uint64, _P, _P, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, _P, _P]
+_LIB.sj_window_bottom.restype = None
 _LIB.sj_annotate.argtypes = [ctypes.c_uint32, ctypes.c_uint64, _P, _P, _P, ctypes.c_uint64, _P, _P, _P,
                              ctypes.c_uint32, ctypes.c_uint32, _P, _P, _P, _P, _P]
-THREADS = os.cpu_count() or 1
+THREADS = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1  # Slurm: the job's CPUs
 
 
-MAX_BYTES = 4 << 30  # refuse joins whose pair keys need more (this machine has 16 GB)
+MAX_BYTES = int(os.environ.get("SEGJOIN_MAX_BYTES", 4 << 30))  # pair counts and edges (laptop: 4 GB)
 
 
 def tree(seg, prot, n_seg, frac=1.0, floor=0.0, max_np=0, threads=THREADS, max_bytes=MAX_BYTES,
-         lo=None, hi=None, prof_of_seg=None, vov=0.75):
+         lo=None, hi=None, prof_of_seg=None, vov=0.75, k=0):
     """With lo, hi (residue range per occurrence) and prof_of_seg: the vertical tree, where a pair
-    counts on a protein only for windows of different profiles overlapping >= vov of the shorter."""
+    counts on a protein only for windows of different profiles overlapping >= vov of the shorter.
+    k > 0: each window keeps its bottom-k proteins by hash, and a pair's Jaccard is estimated over the
+    proteins below the smaller of its two windows' thresholds (windows with <= k proteins exact)."""
     seg = np.ascontiguousarray(seg, np.uint32)
     prot = np.ascontiguousarray(prot, np.uint32)
     m = max(n_seg - 1, 0)
@@ -53,16 +57,27 @@ def tree(seg, prot, n_seg, frac=1.0, floor=0.0, max_np=0, threads=THREADS, max_b
     h, st = np.zeros(m, np.float32), np.zeros(4, np.uint64)
     out = (a.ctypes.data, b.ctypes.data, h.ctypes.data, st.ctypes.data)
     if prof_of_seg is None:
-        k = _LIB.sj_tree(len(seg), seg.ctypes.data, prot.ctypes.data, n_seg, frac, floor, max_np, threads,
+        k = _LIB.sj_tree(len(seg), seg.ctypes.data, prot.ctypes.data, n_seg, frac, floor, max_np, k, threads,
                          max_bytes, *out)
     else:
         lo, hi, pr = (np.ascontiguousarray(x, np.uint32) for x in (lo, hi, prof_of_seg))
         k = _LIB.sj_tree_vertical(len(seg), seg.ctypes.data, prot.ctypes.data, lo.ctypes.data, hi.ctypes.data,
-                                  pr.ctypes.data, vov, n_seg, frac, floor, max_np, threads, max_bytes, *out)
+                                  pr.ctypes.data, vov, n_seg, frac, floor, max_np, k, threads, max_bytes, *out)
     if k == 2**64 - 1:
         raise MemoryError(f"segjoin: the edges need ~{int(st[0]) / 2**30:.1f} GB "
                           f"(limit {max_bytes / 2**30:.1f} GB); lower frac, raise floor or set max_np")
     return np.c_[a[:k], b[:k], h[:k]], dict(zip(("kept", "work", "edges", "buckets"), st.tolist()))
+
+
+def window_bottom(seg, prot, n_seg, k, threads=THREADS):
+    """Per window, its distinct proteins' hashes (top 53 bits of p x MIX): the k-th smallest (2**64 - 1 if
+    fewer) and how many there are."""
+    seg = np.ascontiguousarray(seg, np.uint32)
+    prot = np.ascontiguousarray(prot, np.uint64)
+    kth, m = np.zeros(n_seg, np.uint64), np.zeros(n_seg, np.uint64)
+    _LIB.sj_window_bottom(len(seg), seg.ctypes.data, prot.ctypes.data, n_seg, k, threads, kth.ctypes.data,
+                          m.ctypes.data)
+    return kth, m
 
 
 def annotate(merges, seg, prot, prof_of_seg, k=256, cap=64):

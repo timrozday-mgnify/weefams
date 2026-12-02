@@ -28,6 +28,7 @@ import pyhmmer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from boundaries import ALPH, aligner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "segjoin"))
 
 AA = "ACDEFGHIKLMNPQRSTVWY"
 BG = np.array(pyhmmer.plan7.Background(ALPH).residue_frequencies)[:20]
@@ -175,18 +176,17 @@ def kmv(hashes, k):
     return len(hs) if len(hs) < k else (k - 1) / (hs[k - 1] / 2.0 ** 53)
 
 
-def member_thresh(occ, n, frac, k=K_MEMBERS):
-    """Per window (occ: window, protein columns of the protein sample, hash < frac), the hash
+def member_thresh(win, prot, n, frac, k=K_MEMBERS):
+    """Per window (win, prot: one occurrence each, of the protein sample, hash < frac), the hash
     threshold of its member sample: the k-th smallest sampled hash (the exact global bottom-k, the
     sample being the lowest hashes), else about 2k expected members, at most everything (2**53)."""
-    hs = h53(occ[:, 1]).astype(np.float64)  # 53 bits: exact in float64
-    u = np.unique(np.c_[occ[:, 0].astype(np.float64), hs], axis=0)  # distinct (window, hash), sorted
-    m = np.bincount(u[:, 0].astype(np.int64), minlength=n)
-    first = np.r_[0, np.cumsum(m)[:-1]]
+    import segjoin  # the per-window bottom-k in Rust: a sort per window, not one over every occurrence
+    kth, m = segjoin.window_bottom(win, prot, n, k)
+    m = m.astype(np.int64)
     t = np.minimum(2.0 ** 53, 2 * k * frac * 2.0 ** 53 / np.maximum(m, 1))
     t[m == 0] = 2.0 ** 53
     big = m >= k
-    t[big] = u[first[big] + k - 1, 1]
+    t[big] = kth[big].astype(np.float64)  # 53 bits: exact in float64
     return t
 
 
@@ -205,7 +205,8 @@ def _selftest():
     sizes = [200, 5_000, 30_000, 200_000]  # proteins per window; sample 1%: thresholds keep the bottom-600
     occ = np.concatenate([np.c_[np.full(z, w), rng.choice(10 ** 8, z, replace=False)] for w, z in enumerate(sizes)])
     ho = h53(occ[:, 1]).astype(np.float64)
-    th = member_thresh(occ[ho < 0.01 * 2 ** 53], len(sizes), 0.01)
+    s01 = occ[ho < 0.01 * 2 ** 53]
+    th = member_thresh(s01[:, 0], s01[:, 1], len(sizes), 0.01)
     for w in range(len(sizes)):
         hw = np.sort(ho[occ[:, 0] == w])
         assert th[w] >= hw[min(len(hw), K_MEMBERS) - 1] and (hw <= th[w]).sum() <= 4 * K_MEMBERS, (w, th[w])

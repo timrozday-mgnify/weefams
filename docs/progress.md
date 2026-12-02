@@ -170,3 +170,26 @@ The plan is Part C of `weefams-hpc-plan.md`; the measurements, in full, are its 
   columns. At most 9–20% of candidates could be dropped; the lite gate kept is "region recall 0 with ≥ 10 held-out
   members". The sample's groups are small (a median of 7 held-out members a candidate); `hpc/weefams/propose` repeats
   this on the `dark` subset's whole groups.
+
+## VTREE at the pfam subset's density (2026-12-02, laptop; image 0.11)
+
+The pfam subset's first rung (`hpc/weefams/subset`: 200 families spread over many groups, so many profiles stack on
+each protein) ran VTREE for hours. Four changes, in segjoin and `vtree`:
+- **Bottom-k proteins per window** (`--tree_k`, default 1,000): each window keeps its 1,000 smallest protein hashes
+  in the tree's sample, and a pair's Jaccard is counted over the proteins below the smaller of its two windows'
+  thresholds (the coordinated bottom-k estimate; windows with ≤ 1,000 proteins stay exact). The only change that
+  alters the tree. On the 1 M test the candidate weefams' ARI against the exact tree is 0.92 / 0.81 / 0.78 / 0.73 at
+  k 2,000 / 1,000 / 250 / 50, but the weefams built from them don't move: 6,254 (exact), 6,261 / 6,254 / 6,270 /
+  6,268, median self-recall 0.91 and cut 30.6 bits for every k. (ARI is noisy here: a protein fraction of 0.1 gives
+  0.95, of 0.25 0.88.)
+- **Pairs by a sweep:** each protein's occurrences in residue order, so only overlapping ones are paired (the
+  vertical rule needs ≥ 75% overlap): the same edges, a third of the pair work.
+- **Pair counts in a hash map** per thread, not a key per pair sorted: the same edges, a fifth less time in the join.
+  segjoin's budget for counts and edges is now a quarter of VTREE's memory (`SEGJOIN_MAX_BYTES`, from Nextflow), not
+  the laptop's 4 GB, which also capped the edges at about 50 M.
+- **Occurrences as uint32 columns**, file by file, and the member thresholds (`member_thresh`) in Rust: a sort per
+  window instead of `np.unique(axis=0)` over every occurrence (0.19 s against 27 s at 34 M occurrences). Same output.
+
+Synthetic pfam-like occurrences (20 families of 5,000 proteins, 60 profiles a family, 343 occurrences a protein):
+VTREE 44 s old, 16 s new exact, 7 s at k 1,000, 3 s at k 250; peak 2.7 GB old, 2.1 GB at k 1,000. The pfam subset's
+windows have far more than 1,000 sampled proteins, so k cuts more there.

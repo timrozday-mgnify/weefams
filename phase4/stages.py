@@ -63,6 +63,7 @@ import weefams as wf  # noqa: E402
 from boundaries import ALPH, build_model  # noqa: E402
 
 PROCS = int(os.environ.get("STAGE_CPUS", sp.PROCS))
+TREE_K = 1000  # vertical tree: bottom-k proteins per window (0: every sampled protein; nextflow.config tree_k)
 
 
 def h53(p):
@@ -468,17 +469,35 @@ def build(a):
     print(f"build r{a.round} batch {a.batch}: {len(hmms)} node profiles")
 
 
+def load_occ_columns(paths):
+    """Window, protein, first and last residue as uint32 columns, file by file (16 bytes an occurrence; proteins
+    renumbered densely if any id is >= 2^32, as tree_proteins does), and the protein ids as stored (for hashes)."""
+    cols = [[], [], [], []]
+    for f in paths:
+        z = np.load(f)
+        for c, k in zip(cols, ("window", "protein", "lo", "hi")):
+            v = z[k]
+            c.append(v.astype(np.uint32) if k != "protein" or not len(v) or v.max() < 2 ** 32 else v)
+    out = [np.concatenate(c) if c else np.zeros(0, np.uint32) for c in cols]
+    return out[0], out[1], out[2], out[3]
+
+
 def vtree(a):
-    """Vertical tree over all round-0 occurrences (exact; other profile, overlapping residues) and
-    the candidate weefams: maximal nodes below hcut, plus windows under none."""
+    """Vertical tree over the round-0 occurrences of the protein sample (other profile, overlapping residues),
+    each window's proteins sampled to its bottom-k by hash (a.tree_k; 0: all), and the candidate weefams:
+    maximal nodes below hcut, plus windows under none."""
     d = Path(a.dir)
-    occ = load_occs(sorted(d.glob("occs_0_*_*.npz")))  # proteins with hash < SEG_FRAC
+    t0 = time.time()
+    win, prot, lo, hi = load_occ_columns(sorted(d.glob("occs_0_*_*.npz")))  # proteins with hash < SEG_FRAC
     seg_prof = window_profiles(d, 0)
     n = len(seg_prof)
-    prot = tree_proteins(occ[:, 1])
-    merges, sj = segjoin.tree(occ[:, 0], prot, n, frac=1.0, floor=sp.FLOOR, lo=occ[:, 2], hi=occ[:, 3],
-                              prof_of_seg=seg_prof)
-    ann = segjoin.annotate(merges, occ[:, 0], prot, seg_prof)
+    tp = tree_proteins(prot) if prot.dtype != np.uint32 else prot
+    print(f"vtree: {len(win):,} occurrences loaded, {time.time() - t0:.0f} s", flush=True)
+    merges, sj = segjoin.tree(win, tp, n, frac=1.0, floor=sp.FLOOR, lo=lo, hi=hi, prof_of_seg=seg_prof,
+                              threads=PROCS, k=a.tree_k)
+    del lo, hi
+    print(f"vtree: tree {sj}, {time.time() - t0:.0f} s", flush=True)
+    ann = segjoin.annotate(merges, win, tp, seg_prof)
     m = len(ann["height"])
     parent_h = np.full(n + m, np.inf)  # height of each node's parent (inf: a root)
     for i in range(m):
@@ -488,12 +507,12 @@ def vtree(a):
     cand = np.full(n, -1, np.int64)  # window -> index of its candidate in wnodes (they partition the windows)
     for i, x in enumerate(nodes):
         cand[_leaves(int(x), n, ann)] = i
-    np.savez(d / "wsample.npz", cand=cand, thresh=wf.member_thresh(occ, n, sp.FRAC))
+    np.savez(d / "wsample.npz", cand=cand, thresh=wf.member_thresh(win, prot, n, sp.FRAC))
     cols = window_columns(d, 0)
     pickle.dump({"ann": ann, "n": n, "seg_prof": seg_prof, "join": sj, "win_cols": cols}, open(d / "vtree.pkl", "wb"))
     np.save(d / "wnodes.npy", nodes)
-    print(f"vtree: {n:,} windows, {len(occ):,} occurrences, {sj}; {len(nodes):,} candidate weefams "
-          f"({(nodes < n).sum():,} single windows)")
+    print(f"vtree: {n:,} windows, {len(win):,} occurrences, {sj}; {len(nodes):,} candidate weefams "
+          f"({(nodes < n).sum():,} single windows), {time.time() - t0:.0f} s")
 
 
 def wextract(a):
@@ -993,6 +1012,7 @@ def main():
     p = sub.add_parser("vtree")
     p.add_argument("--dir", required=True)
     p.add_argument("--hcut", type=float, default=wf.HCUT)
+    p.add_argument("--tree-k", type=int, default=TREE_K, help="bottom-k proteins per window in the tree (0: all)")
     p = sub.add_parser("wextract")
     p.add_argument("--shard", type=int, required=True)
     p.add_argument("--of", type=int, required=True, help="build batches")
