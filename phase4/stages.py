@@ -44,6 +44,7 @@ import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor
 import os
 import pickle
+import queue
 import subprocess
 import sys
 import time
@@ -521,29 +522,31 @@ def wextract(a):
     d = Path(a.dir)
     sh = json.load(open(d / "proteins.json"))["shards"][a.shard]
     ws = np.load(d / "wsample.npz")
+    thresh = ws["thresh"]
     rows = []
-    for f in sorted(d.glob(f"occ_0_*_{a.shard}.npz")):  # filtered file by file: memory = what is kept
-        o = load_occ(f)
-        rows.append(o[wf.h53(o[:, 1]).astype(np.float64) <= ws["thresh"][o[:, 0]]].astype(np.int64))
+    for f in sorted(d.glob(f"occ_0_*_{a.shard}.npz")):  # file by file, filtered on the stored columns: memory = kept
+        z = np.load(f)
+        w, p = z["window"], z["protein"]
+        k = wf.h53(p).astype(np.float64) <= thresh[w]
+        rows.append(np.c_[w[k], p[k], z["lo"][k], z["hi"][k]].astype(np.int64))
     occ = np.concatenate(rows) if rows else np.zeros((0, 4), np.int64)
     hs = wf.h53(occ[:, 1])
     seqs = [ln.rstrip("\n") for i, ln in enumerate(open(d / sh["path"])) if i % 2]
     pad = st.W // 2
+    po = occ[np.argsort(occ[:, 1], kind="stable")]
+    bnd = np.r_[0, np.flatnonzero(np.diff(po[:, 1])) + 1] if len(po) else np.zeros(0, np.int64)
+    s0 = np.maximum(np.minimum.reduceat(po[:, 2], bnd) - pad, 1) if len(po) else bnd
+    s1 = np.maximum.reduceat(po[:, 3], bnd) + pad if len(po) else bnd
     seg = {}
-    order = np.argsort(occ[:, 1], kind="stable")
-    po = occ[order]
-    bnd = np.r_[0, np.flatnonzero(np.diff(po[:, 1])) + 1, len(po)]
-    for a0, b0 in zip(bnd[:-1], bnd[1:]):
-        p = int(po[a0, 1])
-        s0 = max(int(po[a0:b0, 2].min()) - pad, 1)
-        s1 = int(po[a0:b0, 3].max()) + pad
+    for p, x0, x1 in zip(po[bnd, 1].tolist(), s0.tolist(), s1.tolist()):
         full = seqs[p - sh["offset"]]
-        seg[p] = (s0, full[s0 - 1:s1], len(full))  # start, segment, protein length
+        seg[p] = (x0, full[x0 - 1:x1], len(full))  # start, segment, protein length
     batch = ws["cand"][occ[:, 0]] % a.of  # wbuild b builds wnodes[b::of]
+    o = np.argsort(batch, kind="stable")  # each batch's rows in their order
+    bs = np.searchsorted(batch[o], np.arange(a.of + 1))
     for b in range(a.of):
-        m = batch == b
-        ps = set(np.unique(occ[m, 1]).tolist())
-        pickle.dump({"occ": occ[m].astype(np.int64), "hash": hs[m], "seq": {p: v for p, v in seg.items() if p in ps}},
+        i = o[bs[b]:bs[b + 1]]
+        pickle.dump({"occ": occ[i], "hash": hs[i], "seq": {p: seg[p] for p in np.unique(occ[i, 1]).tolist()}},
                     open(d / f"wmembers_{a.shard}_{b}.pkl", "wb"))
     print(f"wextract s{a.shard}: {len(occ):,} occurrences kept for {len(np.unique(occ[:, 0])):,} windows, "
           f"{len(seg):,} protein segments, {a.of} batches")
@@ -564,8 +567,8 @@ def _leaves(x, n, ann):
 
 
 def _weefam(x):
-    """Build, cut and test the weefam of node x; if it fails self-recall, its children instead.
-    Returns [(row dict, hmm or None)]."""
+    """Build, cut and test the weefam of node x. Returns ((row dict, hmm or None, chaining data), None), or
+    (None, (left, right)) if x is a merge that fails self-recall: its children are tried instead."""
     G = W_G
     n, ann = G["n"], G["ann"]
     wins = _leaves(x, n, ann)
@@ -608,9 +611,9 @@ def _weefam(x):
         chain = {"members": [(x, m[0], m[1], m[2], c0, c1, 1, np.nan, n) for m, (c0, c1), n in zip(tr, core, plen)]
                  + [(x, m[0], m[1], m[2], -1, -1, 0, float(v), n) for m, v, n in zip(te, sc, plen[len(tr):])],
                  "windows": [(x, w) for w in wins]}
-    if not info["accepted"] and x >= n:  # merge rejected: try the children
-        return [r for y in (int(ann["left"][x - n]), int(ann["right"][x - n])) for r in _weefam(y)]
-    return [(info, out, chain)]
+    if not info["accepted"] and x >= n:  # merge rejected: its children are tried instead (wbuild queues them)
+        return None, (int(ann["left"][x - n]), int(ann["right"][x - n]))
+    return (info, out, chain), None
 
 
 CHAIN_COLS = ("wee", "protein", "lo", "hi", "core_lo", "core_hi", "train", "score", "plen")
@@ -657,8 +660,32 @@ def wbuild(a):
     W_G.update(n=n, ann=ann, seg_prof=t["seg_prof"], occ=occ, seq=seq, z=a.z, prefix=a.prefix,
                thresh=np.load(d / "wsample.npz")["thresh"],
                by_w=np.searchsorted(occ[:, 0], np.arange(n + 1)))
+    # every node is a task, and a rejected merge's children go back in the queue, so a deep split doesn't run
+    # serially in one worker; results in depth-first order (each node, or its children's results in its place)
+    done, q = {}, queue.SimpleQueue()
     with ProcessPoolExecutor(PROCS, mp_context=mp.get_context("fork")) as pool:  # raises if a worker dies
-        res = [r for rs in pool.map(_weefam, [int(x) for x in nodes]) for r in rs]
+        def submit(x):
+            pool.submit(_weefam, x).add_done_callback(lambda f: q.put((x, f)))
+        for x in nodes:
+            submit(int(x))
+        pending = len(nodes)
+        while pending:  # each finished node in turn (a queue: no scan of the pending ones)
+            x, f = q.get()
+            pending -= 1
+            done[x] = f.result()
+            for y in done[x][1] or ():
+                submit(y)
+                pending += 1
+
+    res = []
+    for x in nodes:
+        stack = [int(x)]
+        while stack:  # depth-first, left child first
+            r, kids = done[stack.pop()]
+            if kids is None:
+                res.append(r)
+            else:
+                stack += kids[::-1]
     cols = list(res[0][0]) if res else []
     with open(d / f"weefams_{a.batch}.hmm", "wb") as f, open(d / f"weefams_{a.batch}.tsv", "w") as g:
         g.write("\t".join(cols) + "\n")
