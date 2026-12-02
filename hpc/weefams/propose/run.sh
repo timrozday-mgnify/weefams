@@ -28,10 +28,11 @@ here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.9.sif
 bin=$(command -v apptainer || command -v singularity)
 py() {  # the container sees only $HOME, $PWD and /tmp unless bound: bind the file systems the inputs live on
     local b=() p
-    for p in "$mask" "$proteins" "$clusters" "$here"; do t=/$(cut -d/ -f2 <<< "$p"); [[ " ${b[*]-} " == *" $t "* ]] || b+=(-B "$t"); done
+    for p in "$mask" "$proteins" "$clusters" "$here" "$(realpath "$MASK")" "$(realpath "$PROTEINS")" \
+             "$(realpath "$CLUSTERS")"; do t=/$(cut -d/ -f2 <<< "$p"); [[ " ${b[*]-} " == *" $t "* ]] || b+=(-B "$t"); done
     "$bin" exec "${b[@]}" "$sif" python "$@"
 }
-mask=$(realpath "$MASK") proteins=$(realpath "$PROTEINS") clusters=$(realpath "$CLUSTERS")
+mask=$(realpath -s "$MASK") proteins=$(realpath -s "$PROTEINS") clusters=$(realpath -s "$CLUSTERS")
 sets="cluster/all_msa cluster/all_pieces weefam/all_pieces"
 
 link_run() {  # dir src: occurrences and weefams of the run in src, side by side, as propose*.py read a run

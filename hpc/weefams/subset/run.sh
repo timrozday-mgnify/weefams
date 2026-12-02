@@ -26,11 +26,15 @@ set -euo pipefail
 sif=../weefams_0.9.sif
 [[ -f $sif ]] || { echo "no $sif: run 00-container first" >&2; exit 1; }
 bin=$(command -v apptainer || command -v singularity)
-# the container sees only $HOME, $PWD and /tmp unless bound: bind the file systems the inputs live on (the top
-# directory of each, e.g. /gpfs, so symlinks within it resolve too)
+# Paths as given (absolute, symlinks kept: /nfs/production may resolve to /gpfs/production, which the container
+# may not have). The container sees only $HOME, $PWD and /tmp unless bound: bind the top directory of each input, as
+# given and as resolved, so symlinks within it resolve too.
+release=$(realpath -s "$RELEASE") clusters=$(realpath -s "$CLUSTERS")
 binds=()
-for p in "$(realpath "$RELEASE")" "$(realpath "$CLUSTERS")"; do t=/$(cut -d/ -f2 <<< "$p"); [[ " ${binds[*]-} " == *" $t "* ]] || binds+=(-B "$t"); done
-"$bin" exec "${binds[@]}" "$sif" python /opt/mgx/phase4/subset.py --release "$(realpath "$RELEASE")" --clusters "$(realpath "$CLUSTERS")" \
+for p in "$release" "$clusters" "$(realpath "$RELEASE")" "$(realpath "$CLUSTERS")"; do
+    t=/$(cut -d/ -f2 <<< "$p"); [[ " ${binds[*]-} " == *" $t "* ]] || binds+=(-B "$t")
+done
+"$bin" exec "${binds[@]}" "$sif" python /opt/mgx/phase4/subset.py --release "$release" --clusters "$clusters" \
     --out "${OUT:-out}" --families "${FAMILIES:-200}" --min-groups "${MIN_GROUPS:-50}" --target "${TARGET:-5000000}" \
     --min-size "${MIN_SIZE:-1}" --seed "${SEED:-1}" --threads "${SLURM_CPUS_PER_TASK:-32}" --memory 192GB
 rm -rf "${OUT:-out}/duckdb_tmp"
