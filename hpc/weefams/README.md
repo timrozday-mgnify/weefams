@@ -6,8 +6,8 @@ One directory per run of `nextflow/weefams.nf` (method: `docs/weefams.md`). Ever
 <base>/weefams/                               the repository (only nextflow/ is used: the code is in the image)
 <base>/weefams_runs/weefams/                  a copy of this directory
     site.config  common.sh                    shared by every run
-    weefams_0.9_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
-    weefams_0.9.sif                  built by 00-container
+    weefams_0.10_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
+    weefams_0.10.sif                  built by 00-container
     inputs/test-1m/                           sub1m.one.faa and c30_cluster.tsv (from the laptop's data/scale/cl/)
     <run>/run.sh                              results/, work/ and the head job's log land here
 ```
@@ -26,7 +26,7 @@ cd weefams/ladder-full && PROTEINS=/path/to/proteins.fa.gz CLUSTERS=/path/to/clu
 
 `sample10/` and `full/` still run one search of a given `PROFILES` file, as before the ladder.
 
-A resubmission resumes (`-resume`). Results:
+A resubmission resumes (`-resume`), as long as the image is the same: a run started on an older image keeps its old `run.sh` (and that image's `.sif`), since a new image reruns every task. Results:
 - `results/wcollect/weefams.hmm`: the library (HMMs with GA lines);
 - `results/wcollect/weefams.tsv`: every candidate tested;
 - `results/wcollect/weefams.chain.npz`: members, core coordinates and windows, for chaining (docs/weefams.md §3.9);

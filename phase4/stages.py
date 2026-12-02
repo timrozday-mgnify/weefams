@@ -864,25 +864,35 @@ def csv_rows(path):
     return list(csv.DictReader(open(path), delimiter="\t"))
 
 
+def merge_intervals(s, e):
+    """Disjoint [s, e) intervals with the same union as the intervals [s, e); touching ones are kept apart."""
+    if not len(s):
+        return s, e
+    o = np.argsort(s, kind="stable")
+    s, e = s[o], np.maximum.accumulate(e[o])
+    i = np.flatnonzero(np.r_[True, s[1:] >= e[:-1]])  # touching stays apart: never across a protein boundary
+    return s[i], e[np.r_[i[1:] - 1, len(s) - 1]]
+
+
 def covered(a):
-    """This shard's proteins whose residues this round's occurrences cover by >= a.cover: the next rung leaves them out."""
+    """This shard's proteins whose residues this round's occurrences cover by >= a.cover: the next rung leaves them out.
+    One occurrence file at a time, merged to disjoint intervals over the shard's concatenated residues, so memory is
+    about 50 bytes per occurrence of one file plus the shard's merged intervals."""
     d = Path(a.dir)
     sh = json.load(open(d / "proteins.json"))["shards"][a.shard]
     names, lens = [], []
     for name, seq in read_fasta(d / sh["path"]):
         names.append(name[1:].split(None, 1)[0])
         lens.append(len(seq))
-    occ = load_occs(sorted(d.glob(f"occ_*_{a.shard}.npz")))
-    occ = occ[np.lexsort((occ[:, 2], occ[:, 1]))]
-    cov = np.zeros(len(names), np.int64)
-    p = end = -1
-    for _, q, lo, hi in occ.tolist():  # residues under any occurrence, per protein
-        if q != p:
-            p, end = q, -1
-        lo = max(lo, end + 1)
-        if hi >= lo:
-            cov[q - sh["offset"]] += hi - lo + 1
-            end = hi
+    base = np.r_[0, np.cumsum(lens, dtype=np.int64)]
+    ss, es = [np.zeros(0, np.int64)], [np.zeros(0, np.int64)]
+    for f in sorted(d.glob(f"occ_*_{a.shard}.npz")):
+        z = np.load(f)
+        b = base[z["protein"] - sh["offset"]]
+        s, e = merge_intervals(b + z["lo"] - 1, b + z["hi"])  # residues lo..hi, 1-based
+        ss.append(s), es.append(e)
+    s, e = merge_intervals(np.concatenate(ss), np.concatenate(es))
+    cov = np.bincount(np.searchsorted(base, s, "right") - 1, weights=e - s, minlength=len(lens))
     keep = cov >= a.cover * np.array(lens)
     ids = np.array([mgyp(n) for n, k in zip(names, keep) if k], np.int64)
     np.save(d / f"covered_{a.shard}.npy", ids)
