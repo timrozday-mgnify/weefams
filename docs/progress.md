@@ -193,3 +193,20 @@ each protein) ran VTREE for hours. Four changes, in segjoin and `vtree`:
 Synthetic pfam-like occurrences (20 families of 5,000 proteins, 60 profiles a family, 343 occurrences a protein):
 VTREE 44 s old, 16 s new exact, 7 s at k 1,000, 3 s at k 250; peak 2.7 GB old, 2.1 GB at k 1,000. The pfam subset's
 windows have far more than 1,000 sampled proteins, so k cuts more there.
+
+## CHAIN, WBUILD, WEXTRACT at density (2026-12-03, laptop; image 0.12)
+
+The stages after VTREE that grow with stacked profiles, rewritten with the same outputs:
+- **CHAIN** (`chaining.edges`): pair instances in one pass (each member row's partners on its protein by one
+  `searchsorted`, not one pass per neighbour distance, whose count is the stacking depth), and the per-pair
+  statistics grouped in numpy (offsets' medians, distinct agreeing proteins, members with room for the other core)
+  instead of a Python loop over pairs.
+- **WBUILD**: a merge that fails self-recall puts its children back in the worker pool, instead of the worker trying
+  them one after another, so a deep split no longer runs in one process; results in the old order.
+- **WEXTRACT**: the stored columns filtered file by file before widening, and the build batches split by one sort
+  (it made a mask and a dictionary scan per batch, 200 batches on the HPC).
+
+Checked on the 1 M test and on it with initial profiles from 30% clusters of ≥ 5 members (9,455 profiles, 24.7 M
+occurrences, 24,353 weefams at median self-recall 0.76 in 11 minutes): identical batch files, tables, models (but
+HMMER's DATE and COM lines) and chaining edges. CHAIN's edges 6.4 → 4.7 s there; WBUILD (143 s) and WEXTRACT (7 s)
+unchanged in time, since no candidate there splits deeply: the gains are for the pfam subset's large candidates.

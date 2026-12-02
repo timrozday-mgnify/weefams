@@ -23,7 +23,7 @@ source ../common.sh
 : "${MASK:?set MASK to the directory of the masking run (results/search/, results/wcollect/)}"
 : "${PROTEINS:?set PROTEINS to the FASTA the masking run searched}"
 : "${CLUSTERS:?set CLUSTERS to the 30% cluster table (representative, member)}"
-here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.11.sif
+here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.12.sif
 [[ -f $sif ]] || { echo "no $sif: run 00-container first" >&2; exit 1; }
 bin=$(command -v apptainer || command -v singularity)
 py() {  # the container sees only $HOME, $PWD and /tmp unless bound: bind the file systems the inputs live on
