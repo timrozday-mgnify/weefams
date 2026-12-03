@@ -8,37 +8,21 @@ kept if any of its profiles is). Also the candidates' density in their source gr
 """
 import argparse
 import csv
-import glob
+import sys
 from pathlib import Path
 
 import numpy as np
 import pyhmmer
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from masked import merge_intervals, occurrences, read_masked, uncovered_in, wee_map  # noqa: E402
 
 ap = argparse.ArgumentParser()
 for k in ("--cands", "--groups", "--run", "--hmm", "--masked"):
     ap.add_argument(k, required=True)
 a = ap.parse_args()
 
-unc = []
-for ln in open(a.masked):
-    if ln[0] != ">":
-        unc.append(np.frombuffer(ln.strip().encode(), np.uint8) != ord("X"))
-base = np.r_[0, np.cumsum([len(u) for u in unc])]
-pre = np.r_[0, np.cumsum(np.concatenate(unc))]  # uncovered residues before each global position
-
-
-def covered(iv):
-    """Uncovered residues under the union of intervals iv (protein, lo, hi; 1-based)."""
-    if not len(iv):
-        return 0
-    g0, g1 = base[iv[:, 0]] + iv[:, 1] - 1, base[iv[:, 0]] + iv[:, 2]  # [g0, g1)
-    o = np.argsort(g0)
-    g0, g1 = g0[o], np.maximum.accumulate(g1[o])
-    start = np.r_[True, g0[1:] > g1[:-1]]
-    s0 = g0[start]
-    s1 = g1[np.r_[np.flatnonzero(start)[1:] - 1, len(g0) - 1]]
-    return int((pre[s1] - pre[s0]).sum())
-
+_, unc, base = read_masked(a.masked)
 
 with pyhmmer.plan7.HMMFile(a.hmm) as f:
     names = [h.name for h in f]
@@ -48,19 +32,33 @@ by = {r["name"]: r for r in rows}
 assert set(names) <= set(by), "candidates.tsv and the HMM file are from different runs"
 run = Path(a.run)
 z = np.load(run / "weefams.chain.npz")
-wee_of = dict(zip(z["window"].tolist(), z["win_wee"].tolist()))
+wins, wees = wee_map(z)
 profs = {}
 for w, p in zip(z["win_wee"].tolist(), z["profile"].tolist()):
     profs.setdefault(w, set()).add(names[p])
-iv = {}
-for f in glob.glob(str(run / "occ_0_*_*.npz")):
-    o = np.load(f)
-    k = np.isin(o["window"], list(wee_of))
-    for w, p, lo, hi in zip(o["window"][k].tolist(), o["protein"][k].tolist(), o["lo"][k].tolist(), o["hi"][k].tolist()):
-        iv.setdefault(wee_of[w], []).append((p, lo, hi))
-iv = {w: np.array(v, np.int64) for w, v in iv.items()}
+# each accepted weefam's occurrences as intervals over the residues end to end, merged per weefam and file
+iw, iss, ies = [np.zeros(0, np.int64)], [np.zeros(0, np.int64)], [np.zeros(0, np.int64)]
+
+
+def per_file(w, p, s, e):
+    wee = wees[np.searchsorted(wins, w)]
+    off = wee * (base[-1] + 1)  # weefams apart, so one merge keeps each weefam's own intervals
+    s2, e2 = merge_intervals(off + s, off + e)
+    k = s2 // (base[-1] + 1)
+    iw.append(k), iss.append(s2 - k * (base[-1] + 1)), ies.append(e2 - k * (base[-1] + 1))
+
+
+occurrences(run, base, wins, per_file)
+IW, IS, IE = np.concatenate(iw), np.concatenate(iss), np.concatenate(ies)
+
+
+def covered(sel):
+    """Uncovered residues under the union of the intervals of the weefams in sel (a bool per interval)."""
+    return uncovered_in(unc, *merge_intervals(IS[sel], IE[sel]))
+
+
 gave = {n for ps in profs.values() for n in ps}
-total = covered(np.concatenate(list(iv.values())))
+total = covered(np.ones(len(IW), bool))
 
 g = [r for r in csv.DictReader(open(a.groups), delimiter="\t") if r["pieces"] != ""]
 cnt = {}
@@ -93,5 +91,5 @@ print(f"  {'rule':40s} {'kept':>6s} {'feed a weefam':>14s} {'coverage kept':>14s
 for name, ok in rules.items():
     keep = {n for n in names if ok(n)}
     ws = [w for w, ps in profs.items() if ps & keep]
-    cov = covered(np.concatenate([iv[w] for w in ws if w in iv])) if ws else 0
+    cov = covered(np.isin(IW, ws))
     print(f"  {name:40s} {len(keep) / len(names):6.2f} {len(keep & gave) / max(len(keep), 1):14.2f} {cov / total:14.2f}")

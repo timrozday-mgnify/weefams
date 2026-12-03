@@ -31,6 +31,8 @@ py() {  # the container sees only $HOME, $PWD and /tmp unless bound: bind the fi
     local b=() p
     for p in "$mask" "$proteins" "$clusters" "$here" "$(realpath "$MASK")" "$(realpath "$PROTEINS")" \
              "$(realpath "$CLUSTERS")"; do t=/$(cut -d/ -f2 <<< "$p"); [[ " ${b[*]-} " == *" $t "* ]] || b+=(-B "$t"); done
+    # ponytail: the repository's report scripts over 0.13's (occurrences read file by file); drop at the next image
+    for p in masked.py propose_global.py propose_lite.py; do b+=(-B "$repo/explore/$p:/opt/mgx/explore/$p"); done
     "$bin" exec "${b[@]}" "$sif" python "$@"
 }
 mask=$(realpath -s "$MASK") proteins=$(realpath -s "$PROTEINS") clusters=$(realpath -s "$CLUSTERS")
