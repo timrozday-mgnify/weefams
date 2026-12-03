@@ -124,13 +124,27 @@ def by_pieces(seqs, cov):
     prot = np.array([p[0] for p in pc])
     pos, neg, n_pos, edges = [], [], 0, []
     rng = np.random.default_rng(len(pc))
+    al = pyopal.Aligner(mat, gap_open=11, gap_extend=1)
+    # only components are wanted: a query is aligned to the later pieces of other proteins not yet in its component
+    # (a skipped pair joins pieces already joined). Every pair when the edges themselves are used
+    skip = not keep_edges and not G.get("features")
+    idx = np.arange(len(pc))
+    pf = Prefilter(pc, seqs, G["prefilter"]) if G.get("prefilter") else None
     for q, (i, a, b) in enumerate(pc):
-        sc = np.array([r.score for r in pyopal.align(seqs[i][a:b], db, mat, gap_open=11, gap_extend=1, threads=1)])
-        bits = (LAM * sc - math.log(K)) / math.log(2)
-        other = (np.arange(len(pc)) > q) & (prot != i)
-        hit = np.flatnonzero((bits >= thr) & other)
-        if G.get("prefilter"):  # the edge only if the pair also passes the k-mer rule (a prefilter before the SW)
-            hit = np.array([t for t in hit if rule_ok(pc, seqs, q, t, G["prefilter"])], np.int64)
+        other = (idx > q) & (prot != i)
+        if pf is not None:  # a k-mer rule a pair must pass to be aligned at all
+            other &= pf.passes(q)
+        if skip:
+            r = roots(par, idx)
+            cand = np.flatnonzero(other & (r != r[q]))
+            if not len(cand):
+                continue
+            sc = np.array([x.score for x in al.align(seqs[i][a:b], db.extract(cand.tolist()))])
+            hit = cand[(LAM * sc - math.log(K)) / math.log(2) >= thr]
+        else:
+            sc = np.array([x.score for x in al.align(seqs[i][a:b], db)])
+            bits = (LAM * sc - math.log(K)) / math.log(2)
+            hit = np.flatnonzero((bits >= thr) & other)
         if keep_edges:
             edges += [(q, int(t)) for t in hit]
         else:
@@ -182,23 +196,49 @@ def merge(par, x):
     par[r] = par[x] = r[0]
 
 
-def rule_ok(pc, seqs, q, t, rule):
-    f = {}
-    for name, k, red in (("3", 3, False), ("4r", 4, True)):
-        x, y = ({}, {})
-        for d, (i, a, b) in ((x, pc[q]), (y, pc[t])):
-            s = seqs[i][a:b].translate(RED) if red else seqs[i][a:b]
-            for j in range(len(s) - k + 1):
-                d.setdefault(s[j:j + k], []).append(j)
-        shared = x.keys() & y.keys()
-        diag = {}
-        for m in shared:
-            for i in x[m]:
-                for j in y[m]:
-                    diag[i - j] = diag.get(i - j, 0) + 1
-        f["s" + name], f["d" + name] = len(shared), max(diag.values(), default=0)
-    key, v = rule.split(">=")
-    return f[{"s3": "s3", "d3": "d3", "r4": "s4r", "d4r": "d4r"}[key]] >= int(v)
+class Prefilter:
+    """A k-mer rule over a group's pieces, as an index: s3 (distinct exact 3-mers shared), d3 (shared 3-mers on one
+    diagonal), r4 / d4r (the same with 4-mers in Murphy's 10-letter alphabet), e.g. "d3>=2". passes(q): a bool per
+    piece, whether its pair with piece q passes (pair_features' rules, before the SW)."""
+
+    def __init__(self, pc, seqs, rule):
+        key, v = rule.split(">=")
+        self.diag, self.min = key[0] == "d", int(v)
+        k, red = (3, False) if key in ("s3", "d3") else (4, True)
+        codes, pos, piece = [], [], []
+        for n, (i, a, b) in enumerate(pc):
+            x = np.frombuffer((seqs[i][a:b].translate(RED) if red else seqs[i][a:b]).encode(), np.uint8)
+            m = len(x) - k + 1
+            if m <= 0:
+                codes.append(np.zeros(0, np.int64)), pos.append(np.zeros(0, np.int64)), piece.append(np.zeros(0, np.int64))
+                continue
+            c = np.zeros(m, np.int64)
+            for j in range(k):  # base 256: every byte its own letter, as the k-mer strings in pair_features
+                c = c * 256 + x[j:j + m]
+            codes.append(c), pos.append(np.arange(m)), piece.append(np.full(m, n))
+        self.q = list(zip(codes, pos))
+        c, ps, pp = np.concatenate(codes), np.concatenate(piece), np.concatenate(pos)
+        o = np.argsort(c, kind="stable")
+        self.c, self.p, self.pos, self.n = c[o], ps[o], pp[o], len(pc)
+
+    def passes(self, q):
+        qc, qj = self.q[q]
+        if self.diag:
+            lo, hi = np.searchsorted(self.c, qc, "left"), np.searchsorted(self.c, qc, "right")
+        else:  # distinct k-mers of the query
+            qc = np.unique(qc)
+            lo, hi = np.searchsorted(self.c, qc, "left"), np.searchsorted(self.c, qc, "right")
+        cnt = hi - lo
+        at = np.repeat(lo - np.r_[0, np.cumsum(cnt)[:-1]], cnt) + np.arange(cnt.sum())
+        tp = self.p[at]
+        if self.diag:  # shared k-mer occurrences per (piece, diagonal); a piece's best diagonal
+            d = self.pos[at] - np.repeat(qj, cnt) + PIECE
+            u, n = np.unique(tp * (2 * PIECE + 1) + d, return_counts=True)
+            score = np.zeros(self.n, np.int64)
+            np.maximum.at(score, u // (2 * PIECE + 1), n)
+        else:  # distinct shared k-mers per piece
+            score = np.bincount(np.unique(tp * (1 << 40) + np.repeat(qc, cnt)) >> 40, minlength=self.n)
+        return score >= self.min
 
 
 RED = str.maketrans("LVIMCAGSTPFYWEDNQKRH", "LLLLCAGSSPFFFEEEEKKH")  # Murphy's 10-letter alphabet
@@ -434,7 +474,7 @@ if __name__ == "__main__":
     ap.add_argument("--groups", type=int, default=0, help="this many groups, spread over the sizes (0: all)")
     ap.add_argument("--procs", type=int, default=6)
     ap.add_argument("--methods", default="msa,pieces")
-    ap.add_argument("--prefilter", help="a k-mer rule a piece pair must also pass to be an edge, e.g. d3>=2")
+    ap.add_argument("--prefilter", help="a k-mer rule a piece pair must pass to be aligned, e.g. d3>=2 (s3, d3, r4, d4r)")
     ap.add_argument("--save-hmm", choices=("passed", "failed", "all"),
                     help="<passed|failed>_<method>.hmm: the testable candidates the gate passed, or failed")
     ap.add_argument("--extra-bits", type=float, default=0, help="stricter edges: this many bits over E <= 1")

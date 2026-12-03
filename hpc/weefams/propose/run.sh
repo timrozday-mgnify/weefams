@@ -16,7 +16,8 @@
 # MASK: a finished weefams.nf run on PROTEINS (results/search/occ_*.npz, results/wcollect/), from one FASTA with no
 # SAMPLE or EXCLUDE: protein ids are then positions in PROTEINS, as propose.py reads them. PROTEINS: two-line FASTA
 # (subset.py's). Settings: NGROUPS=3000 (groups of each kind, spread over the sizes; 0 all), MIN_MEMBERS=10,
-# EXTRA_BITS=5, and PER CHUNKS BATCHES FRAC for the global runs (500000 10 200 0.4, the subset ladder's).
+# EXTRA_BITS=5, PREFILTER=d4r>=2 (the k-mer rule a piece pair must pass to be aligned; PREFILTER= for every pair),
+# and PER CHUNKS BATCHES FRAC for the global runs (500000 10 200 0.4, the subset ladder's).
 # Outputs: cluster/ and weefam/ (groups.tsv, candidates.tsv, all_<method>.hmm), masked.faa, global_*/ (a weefams.nf
 # run each), summary.txt. Each step skips what it finished; resubmit to resume.
 source ../common.sh
@@ -52,6 +53,7 @@ if [[ ${STEP:-propose} == propose ]]; then
     link_run mask "$mask"
     p=(/opt/mgx/explore/propose.py --faa "$proteins" --clusters "$clusters" --run mask --procs "${SLURM_CPUS_PER_TASK:-32}"
        --extra-bits "${EXTRA_BITS:-5}" --save-hmm all --groups "${NGROUPS:-3000}" --min-members "${MIN_MEMBERS:-10}")
+    pf=${PREFILTER-d4r>=2}; [[ -n $pf ]] && p+=(--prefilter "$pf")
     [[ -s cluster/candidates.tsv ]] || py "${p[@]}" --out cluster --masked masked.faa
     [[ -s weefam/candidates.tsv ]] || py "${p[@]}" --out weefam --by weefam --methods pieces
     grep -c '^NAME' cluster/all_*.hmm weefam/all_*.hmm
