@@ -25,8 +25,8 @@
 source ../common.sh
 : "${PROTEINS:?set PROTEINS to the protein FASTA (plain or .gz), or a glob of several}"
 : "${CLUSTERS:?set CLUSTERS to the 30% cluster table (representative, member)}"
-[[ -f ../weefams_0.12.sif ]] || { echo "no ../weefams_0.12.sif: run 00-container first" >&2; exit 1; }
-here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.12.sif
+[[ -f ../weefams_0.13.sif ]] || { echo "no ../weefams_0.13.sif: run 00-container first" >&2; exit 1; }
+here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.13.sif
 proteins=$(realpath "$(dirname "$PROTEINS")")/$(basename "$PROTEINS")  # may be a glob: Nextflow expands it
 clusters=$(realpath "$CLUSTERS")
 prev= input=$proteins
