@@ -352,9 +352,18 @@ def main(a):
                 f.write(f">{n}\n{s}\n")
     if a.by == "weefam":  # C3c: the proteins a weefam occurs in, whatever their 30% group
         pairs = np.unique(np.concatenate(pairs))
-        w, cut = np.unique(pairs // len(seqs), return_index=True)
-        groups = [(f"wee{x}", ps.tolist()) for x, ps in zip(w.tolist(), np.split(pairs % len(seqs), cut[1:]))]
-    groups = [(r, sorted(g, key=lambda x: int(wf.h53(x)))[:CAP]) for r, g in groups if len(g) >= a.min_members]
+        w, prot = pairs // len(seqs), pairs % len(seqs)
+        del pairs
+        o = np.lexsort((wf.h53(prot), w))  # each weefam's proteins by hash: its first CAP are the ones kept
+        w, prot = w[o], prot[o]
+        del o
+        st = np.r_[0, np.flatnonzero(np.diff(w)) + 1, len(w)]
+        size = np.diff(st)
+        k = (size >= a.min_members) & (len(w) > 0)
+        # only the kept proteins become Python lists (a dense rung has 10^8+ weefam-protein pairs)
+        groups = [(f"wee{w[s0]}", prot[s0:s0 + min(n, CAP)].tolist()) for s0, n in zip(st[:-1][k], size[k])]
+    groups = [(r, np.asarray(g)[np.argsort(wf.h53(g), kind="stable")][:CAP].tolist()) for r, g in groups
+              if len(g) >= a.min_members]
     groups.sort(key=lambda g: -len(g[1]))
     if a.groups:  # every n-th by size, so a subset keeps the size spread
         groups = groups[::max(1, len(groups) // a.groups)][:a.groups]
