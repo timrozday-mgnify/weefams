@@ -27,6 +27,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase4"))
 import weefams as wf  # noqa: E402
 from boundaries import aligner  # noqa: E402
+from stages import merge_intervals  # noqa: E402
 
 SEG_MIN, PIECE, STEP, CAP = 40, 50, 25, 500  # uncovered segment, piece and step (aa); members a group keeps
 LAM, K = 0.267, 0.041  # BLAST's gapped BLOSUM62 11/1 statistics
@@ -304,14 +305,26 @@ def main(a):
             (names if ln[0] == ">" else seqs).append(ln[1:].split(None, 1)[0] if ln[0] == ">" else ln.strip())
     gid = {n: i for i, n in enumerate(names)}
     z = np.load(Path(a.run) / "weefams.chain.npz")
-    wins = np.unique(z["window"])
-    occ = []
+    wins, first = np.unique(z["window"], return_index=True)
+    wees = z["win_wee"][first].astype(np.int64)  # each window's weefam (int32: wee * proteins overflows)
+    base = np.r_[0, np.cumsum([len(x) for x in seqs], dtype=np.int64)]
+    # the mask as disjoint covered intervals over the concatenated residues, one occurrence file at a time (as
+    # stages.covered): memory is the covered regions, not the occurrences (a dense rung has billions)
+    ss, es, pairs = [np.zeros(0, np.int64)], [np.zeros(0, np.int64)], [np.zeros(0, np.int64)]
     for f in glob.glob(str(Path(a.run) / "occ_0_*_*.npz")):
         o = np.load(f)
         k = np.isin(o["window"], wins)
-        occ.append(np.c_[o["protein"][k], o["lo"][k], o["hi"][k]].astype(np.int64))
-    occ = np.concatenate(occ)
-    occ = occ[np.argsort(occ[:, 0], kind="stable")]
+        prot = o["protein"][k].astype(np.int64)
+        b = base[prot]
+        s, e = merge_intervals(b + o["lo"][k] - 1, b + o["hi"][k])
+        ss.append(s), es.append(e)
+        if a.by == "weefam":  # (weefam, protein) pairs, distinct
+            pairs.append(np.unique(wees[np.searchsorted(wins, o["window"][k])] * len(seqs) + prot))
+        del o, k, prot, b
+    s, e = merge_intervals(np.concatenate(ss), np.concatenate(es))
+    del ss, es
+    mp_ = np.searchsorted(base, s, "right") - 1
+    occ = np.c_[mp_, s - base[mp_] + 1, e - base[mp_]]  # protein, lo, hi (1-based): sorted by protein
     G.update(seq=seqs, mp=occ[:, 0], mlo=occ[:, 1], mhi=occ[:, 2])
     groups, cur = [], None
     cl = np.zeros(len(names), np.int64)
@@ -338,19 +351,14 @@ def main(a):
                     s = c.tobytes().decode()
                 f.write(f">{n}\n{s}\n")
     if a.by == "weefam":  # C3c: the proteins a weefam occurs in, whatever their 30% group
-        wee_of = dict(zip(z["window"].tolist(), z["win_wee"].tolist()))
-        by = {}
-        for f in glob.glob(str(Path(a.run) / "occ_0_*_*.npz")):
-            o = np.load(f)
-            k = np.isin(o["window"], wins)
-            for w, p in zip(o["window"][k].tolist(), o["protein"][k].tolist()):
-                by.setdefault(wee_of[w], set()).add(p)
-        groups = [(f"wee{w}", sorted(ps)) for w, ps in by.items()]
+        pairs = np.unique(np.concatenate(pairs))
+        w, cut = np.unique(pairs // len(seqs), return_index=True)
+        groups = [(f"wee{x}", ps.tolist()) for x, ps in zip(w.tolist(), np.split(pairs % len(seqs), cut[1:]))]
     groups = [(r, sorted(g, key=lambda x: int(wf.h53(x)))[:CAP]) for r, g in groups if len(g) >= a.min_members]
     groups.sort(key=lambda g: -len(g[1]))
     if a.groups:  # every n-th by size, so a subset keeps the size spread
         groups = groups[::max(1, len(groups) // a.groups)][:a.groups]
-    print(f"{len(groups):,} groups of >= {a.min_members} members; mask: {len(occ):,} occurrences of {len(wins):,} "
+    print(f"{len(groups):,} groups of >= {a.min_members} members; mask: {len(occ):,} covered intervals from {len(wins):,} "
           f"accepted weefams' windows", flush=True)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
