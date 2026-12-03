@@ -235,3 +235,15 @@ clusters of >= 5 members: 7.1 M instances, 1.48 GB), so about 10^9 instances her
 from a row of its first weefam, so the pairs are now worked in parts by that weefam, about 2^26 instances a part
 (~10 GB): identical edges and near-duplicates at parts of 2^26, 1,000 and 1 instances (one weefam a part), 0.48 GB
 peak at 10^5. Not in an image yet: it goes into the next one, as a new image reruns every task of a running ladder.
+
+## Part C on the dark subset (2026-12-03, Codon; image 0.13)
+
+`hpc/weefams/propose` on `ladder-dark`, masked by `rung_m25`; in full in `weefams-hpc-plan.md` C6.
+- **Coverage is small:** 0.29% (30% groups, msa), 0.28% (pieces) and 0.49% (weefam groups) of about 86 M uncovered
+  residues. Only 563 dark 30% groups have ≥ 10 members with an uncovered segment, about 2% of the uncovered
+  residues; inside them about 14% is covered, as on the laptop.
+- **Little recruitment outside the group:** 9% of what 30% groups' weefams cover (laptop 70%, inflated by groups
+  clustered within its sample); 45% for weefam groups. 64–77% of candidates feed a weefam (laptop 80–91%).
+- **No gate:** the lightest rule (region recall 0 with ≥ 10 held out) drops 5–10% of candidates and 1–5% of
+  coverage for at most 2 points more feeding a weefam.
+- Next: compare with `rung_m10`.
