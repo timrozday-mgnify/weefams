@@ -228,6 +228,13 @@ k 1,000 stays the default: the sample per window, not lost weefams, is what made
 same at both k, so it is set by loading the occurrences, not by the pair counts (the full run's `FRAC` 0.002 loads
 far fewer).
 
+`ladder-dark` rung m25 the same way (k 4,000 from the k 1,000 run's cache, 213 of 548 tasks cached): 41,023 weefams
+against 41,024, from 70,794 and 70,795 candidates; median self-recall 0.969, cut 30.79 bits, 26 members (est.), M 82
+at both; 44,052 windows at both. Every weefam has a counterpart with the same members but 2 (k 1,000) and 4 (k 4,000);
+328,181 and 328,258 sampled member proteins, 85 and 162 in one run only. VTREE about 1 s at both. k binds only on
+windows with more than k sampled proteins, and the dark subset's candidates are small (97.5% single windows, 266 of
+70,794 with ≥ 1,000 members est.), so this tests nothing about k: the pfam subset is the test.
+
 CHAIN was the costly step after SEARCH: its first try failed at 96 GB, the retry peaked at 152-156 GB in 30-33
 minutes on one CPU. `chaining.edges` expanded every pair instance (two training rows on one protein, the second
 starting within 30 residues of the first's end) at once, about 150 bytes each with their sorts (1 M test with
