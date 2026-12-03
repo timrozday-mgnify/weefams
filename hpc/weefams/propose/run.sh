@@ -30,7 +30,8 @@ py() {  # the container sees only $HOME, $PWD and /tmp unless bound: bind the fi
     local b=() p
     for p in "$mask" "$proteins" "$clusters" "$here" "$(realpath "$MASK")" "$(realpath "$PROTEINS")" \
              "$(realpath "$CLUSTERS")"; do t=/$(cut -d/ -f2 <<< "$p"); [[ " ${b[*]-} " == *" $t "* ]] || b+=(-B "$t"); done
-    "$bin" exec "${b[@]}" "$sif" python "$@"
+    # ponytail: the repository's propose.py over 0.12's (components without an edge list); drop at the next image
+    "$bin" exec "${b[@]}" -B "$repo/explore/propose.py:/opt/mgx/explore/propose.py" "$sif" python "$@"
 }
 mask=$(realpath -s "$MASK") proteins=$(realpath -s "$PROTEINS") clusters=$(realpath -s "$CLUSTERS")
 sets="cluster/all_msa cluster/all_pieces weefam/all_pieces"

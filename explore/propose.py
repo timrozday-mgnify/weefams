@@ -118,13 +118,8 @@ def by_pieces(seqs, cov):
     db = pyopal.Database([seqs[i][a:b] for i, a, b in pc])
     mat = ScoringMatrix.from_name("BLOSUM62")
     thr = math.log2(PIECE * PIECE * len(pc) * (len(pc) - 1) / 2) + G.get("extra_bits", 0)  # E <= 1 over the pairs
-    parent = list(range(len(pc)))
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    par = np.arange(len(pc))
+    keep_edges = G.get("min_pair_edges", 1) > 1  # else components grow as hits come, no edge list (dense groups: ~1e8)
     prot = np.array([p[0] for p in pc])
     pos, neg, n_pos, edges = [], [], 0, []
     rng = np.random.default_rng(len(pc))
@@ -135,7 +130,10 @@ def by_pieces(seqs, cov):
         hit = np.flatnonzero((bits >= thr) & other)
         if G.get("prefilter"):  # the edge only if the pair also passes the k-mer rule (a prefilter before the SW)
             hit = np.array([t for t in hit if rule_ok(pc, seqs, q, t, G["prefilter"])], np.int64)
-        edges += [(q, int(t)) for t in hit]
+        if keep_edges:
+            edges += [(q, int(t)) for t in hit]
+        else:
+            merge(par, np.r_[q, hit])
         n_pos += len(hit)
         if G.get("features"):  # pairs for the pseudo-alignment test: every edge, and non-edges at random
             pos += [(q, t) for t in hit]
@@ -152,10 +150,10 @@ def by_pieces(seqs, cov):
         edges = [(q, t) for q, t in edges
                  if npair[(prot[q], prot[t]) if prot[q] < prot[t] else (prot[t], prot[q])] >= G["min_pair_edges"]]
     for q, t in edges:
-        parent[find(t)] = find(q)
+        merge(par, np.array([q, t]))
     comp = {}
-    for q in range(len(pc)):
-        comp.setdefault(find(q), []).append(pc[q])
+    for q, r in enumerate(roots(par, np.arange(len(pc))).tolist()):
+        comp.setdefault(r, []).append(pc[q])
     cands = []
     for ps in comp.values():
         if len({p[0] for p in ps}) < 2:
@@ -168,6 +166,19 @@ def by_pieces(seqs, cov):
                 mem.append([i, a + 1, b])
         cands.append([tuple(m) for m in mem])
     return cands, len(pc)
+
+
+def roots(par, x):
+    r = par[x]
+    while (par[r] != r).any():
+        r = par[r]
+    return r
+
+
+def merge(par, x):
+    """Union-find over numpy: x's components become one, under the smallest root."""
+    r = np.unique(roots(par, x))
+    par[r] = par[x] = r[0]
 
 
 def rule_ok(pc, seqs, q, t, rule):
@@ -373,6 +384,22 @@ def selftest():
     assert pieces(0, 45) == [0] and pieces(0, 50) == [0]
     assert pieces(0, 120) == [0, 25, 50, 70]  # the last piece ends at the segment's end
     assert pieces(100, 200) == [100, 125, 150]
+    rng = np.random.default_rng(0)
+    par, ref = np.arange(300), list(range(300))
+    for _ in range(200):
+        x = rng.integers(0, 300, rng.integers(1, 4))
+        merge(par, x)
+        for y in x[1:]:  # list union-find as the reference
+            a, b = int(x[0]), int(y)
+            while ref[a] != a: a = ref[a]
+            while ref[b] != b: b = ref[b]
+            ref[b] = a
+    lab = roots(par, np.arange(300))
+    def top(i):
+        while ref[i] != i: i = ref[i]
+        return i
+    same = lambda f: {(i, j) for i in range(300) for j in range(i) if f(i) == f(j)}
+    assert same(lambda i: lab[i]) == same(top)
     print("propose ok")
 
 
