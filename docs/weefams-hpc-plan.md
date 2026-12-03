@@ -367,51 +367,16 @@ covered residues as X, the gated candidates as initial profiles; `search-confide
   held-out members). It bites rarely on the sample's small groups; the HPC's groups are larger, so measure its
   reach on the `dark` subset before relying on it.
 
-### C6. The `dark` subset at HPC scale (2026-12-03, Codon; image 0.13)
+### C6. The `dark` subset at HPC scale (2026-12-03, Codon; image 0.13): invalid, to rerun
 
-`hpc/weefams/propose` on `ladder-dark`, masked by `rung_m25`'s accepted weefams: `NGROUPS` 3,000, `MIN_MEMBERS` 10,
-`EXTRA_BITS` 5, `PREFILTER` d4r ≥ 2, every testable candidate through the whole pipeline on `masked.faa` (about
-86 M uncovered residues).
+The first run's `PROTEINS` was the `pfam` subset's `proteins.faa` (5,001,103 proteins), while `MASK` was
+`ladder-dark/rung_m25`, which searched the `dark` subset's (5,000,000). `propose.py` maps the mask's protein ids by
+position, so the dark weefams' occurrences masked unrelated pfam proteins, and nothing failed (cluster members missing
+from `PROTEINS` are skipped). Its `summary.txt` measures nothing; `run.sh` now refuses unless `PROTEINS`, and
+`masked.faa` once written, hold `MASK`'s input names in order.
 
-| | 30% groups, msa | 30% groups, pieces | weefam groups, pieces |
-| --- | ---: | ---: | ---: |
-| groups tested (uncovered residues, summed) | 563 (1.79 M) | 563 (1.79 M) | 1,913 (10.5 M) |
-| candidates; past the gate | 472; 93 | 1,576; 119 | 6,406; 132 |
-| testable candidates | 314 | 300 | 309 |
-| feeding an accepted weefam (laptop) | 71% (87%) | 77% (91%) | 64% (80%) |
-| weefams (median self-recall) | 317 (1.00) | 327 (1.00) | 248 (1.00) |
-| uncovered residues covered (of all) | 249 k (0.29%) | 245 k (0.28%) | 422 k (0.49%) |
-| of those, outside the candidates' own groups | 9% | 9% | 45% |
-| median members a weefam, share outside its groups | 14, 0.00 | 14, 0.00 | 24, 0.35 |
-| candidates a group: median (p90, max) | 1 (1, 2) | 0 (1, 3) | 0 (1, 7) |
-| per 100 members with an uncovered segment | 2.8 | 2.6 | 0.5 |
-| columns (per 1,000 uncovered residues of their groups) | 16 k (9.1) | 16 k (8.7) | 17 k (1.7) |
-
-- **30% groups reach little of the subset:** only 563 groups have ≥ 10 members with an uncovered segment (of the
-  3,000 allowed), holding about 2% of the uncovered residues. Inside them proposing works as on the laptop: 8.3%
-  (msa) and 10.7% (pieces) past the gate, 13.2% together (laptop 18%), and the global runs cover about 14% of their
-  uncovered residues.
-- **Recruitment outside the group nearly vanishes** (9% against the laptop's 70%). The laptop's groups were
-  clustered within its sample, so a real 30% cluster's members sat in several groups and counted as outside; and a
-  random draw of whole groups keeps few of a group's remote relatives. So 9% is nearer the truth for 30% groups than
-  70%, but low for the full release.
-- **Weefam groups give the most** (422 k, 45% of it outside the candidates' groups) at the lowest density (1.7
-  columns per 1,000 uncovered residues).
-- **No gate, confirmed on whole groups:**
-
-  | rule | kept (msa / pieces / weefam) | coverage kept |
-  | --- | ---: | ---: |
-  | the gate (fragment recall ≥ 0.5) | 0.30 / 0.40 / 0.43 | 0.59 / 0.65 / 0.62 |
-  | region recall > 0 | 0.58 / 0.62 / 0.60 | 0.86 / 0.85 / 0.86 |
-  | reject region recall 0 only with ≥ 10 held out | 0.90 / 0.91 / 0.95 | 0.95 / 0.95 / 0.99 |
-  | members ≥ 10 | 0.94 / 0.87 / 0.70 | 0.98 / 0.97 / 0.88 |
-
-  The lite rule drops 5–10% of candidates for 1–5% of coverage and raises the share feeding a weefam by at most 2
-  points (71 → 73%, 77 → 77%, 64 → 65%): not worth a rule. Let every testable candidate through.
-- **Not in `summary.txt`:** the k-mer filters' lines and pairs aligned are empty (`propose.py` fills `pairs` and
-  `edges` only with `--features`, which `run.sh` doesn't pass), and the cluster block prints once per cluster set.
-- **Still to do:** compare with `rung_m10` (A6): what the ladder's next rung covers of what `rung_m25` left, against
-  these runs' 0.3–0.5%.
+What the `dark` subset holds bears on the rerun: 3.35 M groups, 2.77 M of them singletons; 5,854 of ≥ 25 members
+(the ladder's first rung) and 92,539 of 5–24. Proposing in 30% groups of ≥ 10 members reaches few of its proteins.
 
 ## Open questions
 

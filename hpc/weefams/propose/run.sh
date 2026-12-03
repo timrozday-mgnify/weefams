@@ -40,6 +40,15 @@ py() {  # the container sees only $HOME, $PWD and /tmp unless bound: bind the fi
 mask=$(realpath -s "$MASK") proteins=$(realpath -s "$PROTEINS") clusters=$(realpath -s "$CLUSTERS")
 sets="cluster/all_msa cluster/all_pieces weefam/all_pieces"
 
+# propose.py maps MASK's protein ids by position in PROTEINS, so both must hold the same names in the same order (MASK's
+# shards are its whole input: one FASTA, no SAMPLE or EXCLUDE); masked.faa, once written, too.
+names() { grep -h '^>' "$@" | cut -d' ' -f1; }
+ref=$(mktemp); trap 'rm -f "$ref"' EXIT
+names $(printf '%s\n' "$mask"/results/shards/shard_*.faa | sort -V) > "$ref"
+cmp -s <(names "$proteins") "$ref" || { echo "PROTEINS isn't the FASTA MASK searched (names or order differ)" >&2; exit 1; }
+[[ ! -s masked.faa ]] || cmp -s <(names masked.faa) "$ref" || {
+    echo "masked.faa was written from other proteins than MASK's: move cluster/ weefam/ masked.faa global_*/ aside" >&2; exit 1; }
+
 link_run() {  # dir src: occurrences and weefams of the run in src, side by side, as propose*.py read a run
     mkdir -p "$1"
     # site.config publishes only weefams.*: SEARCH's occurrences are in work/, as files in the tasks that finished
