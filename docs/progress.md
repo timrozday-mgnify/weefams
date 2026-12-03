@@ -210,3 +210,28 @@ Checked on the 1 M test and on it with initial profiles from 30% clusters of ≥
 occurrences, 24,353 weefams at median self-recall 0.76 in 11 minutes): identical batch files, tables, models (but
 HMMER's DATE and COM lines) and chaining edges. CHAIN's edges 6.4 → 4.7 s there; WBUILD (143 s) and WEXTRACT (7 s)
 unchanged in time, since no candidate there splits deeply: the gains are for the pfam subset's large candidates.
+
+## Bottom-k at the pfam subset's scale, and CHAIN in parts (2026-12-03, Codon; image 0.12)
+
+`ladder-pfam` rung m25 (5.0 M proteins, `FRAC` 0.4) run twice from the same SEARCH output, `--tree_k` 1,000 and
+4,000:
+
+| | k 1,000 | k 4,000 |
+| --- | ---: | ---: |
+| VTREE | 9 min 36 s, 103.5 GB | 23 min 43 s, 103.5 GB |
+| candidates tested | 266,252 | 266,404 |
+| accepted weefams | 99,650 | 99,844 (+0.2%) |
+| median self-recall, cut, members (est.), M | 0.753, 30.83 bits, 156, 90 | 0.753, 30.83 bits, 157, 90 |
+| windows in accepted weefams | 340,958 | 341,000 |
+
+k 1,000 stays the default: the sample per window, not lost weefams, is what made VTREE fast. VTREE's peak is the
+same at both k, so it is set by loading the occurrences, not by the pair counts (the full run's `FRAC` 0.002 loads
+far fewer).
+
+CHAIN was the costly step after SEARCH: its first try failed at 96 GB, the retry peaked at 152-156 GB in 30-33
+minutes on one CPU. `chaining.edges` expanded every pair instance (two training rows on one protein, the second
+starting within 30 residues of the first's end) at once, about 150 bytes each with their sorts (1 M test with
+clusters of >= 5 members: 7.1 M instances, 1.48 GB), so about 10^9 instances here. A pair's instances all start
+from a row of its first weefam, so the pairs are now worked in parts by that weefam, about 2^26 instances a part
+(~10 GB): identical edges and near-duplicates at parts of 2^26, 1,000 and 1 instances (one weefam a part), 0.48 GB
+peak at 10^5. Not in an image yet: it goes into the next one, as a new image reruns every task of a running ladder.

@@ -13,8 +13,8 @@ Method (docs/phase4.md, "Chaining weefams"; evaluation against Pfam in explore/c
   hash): c(A->B) = agreeing shared proteins / A's members long enough to hold B at that offset;
 - greedy tree: pairs in decreasing score, union-find with each weefam's position in its chain's
   frame; height = 1 - score.
-Memory: about 100 bytes per training row (the file's int32 columns, widened, and their sorts)
-plus 8 bytes per pair instance (two int32 row indices); about 50-60 GB for 3e8 training rows.
+Memory: about 100 bytes per training row (the file's int32 columns, widened, and their sorts), plus about
+150 bytes per pair instance of one part (edges' part, 2^26: ~10 GB); about 50-60 GB for 3e8 training rows.
 
 Self-check: python phase4/chaining.py --selftest
 """
@@ -34,7 +34,7 @@ STOP = 0.9  # chains for profile reduction: units that nearly always occur toget
 
 def groups(key):
     """Start indices of runs of equal values in a sorted key array (with the end)."""
-    return np.r_[0, np.flatnonzero(np.diff(key)) + 1, len(key)]
+    return np.r_[0, np.flatnonzero(np.diff(key)) + 1, len(key)] if len(key) else np.zeros(1, np.int64)
 
 
 def seg_median(x, g):
@@ -43,11 +43,11 @@ def seg_median(x, g):
     return (x[g[:-1] + (n - 1) // 2] + x[g[:-1] + n // 2]) / 2.0
 
 
-def edges(z, plen=None, chunk=1 << 24):
+def edges(z, plen=None, chunk=1 << 24, part=1 << 26):
     """Candidate pairs: rows (A, B, offset, agreeing shared proteins, agreeing share, c(A->B), c(B->A),
     A's core length, B's core length); near-duplicate pairs; the training rows (W, P, L0, L1) used.
     plen: protein lengths by id (default: the chain file's plen column). Vectorised over pairs (chunk:
-    member rows expanded at a time for the containment counts)."""
+    member rows expanded at a time for the containment counts; part: pair instances worked at a time)."""
     tr = (z["train"] == 1) & (z["core_lo"] > 0)
     W, P, L0, L1 = (z[k][tr].astype(np.int64) for k in ("wee", "protein", "core_lo", "core_hi"))
     PL = z["plen"][tr].astype(np.int64) if plen is None else np.asarray(plen)[P]
@@ -74,53 +74,23 @@ def edges(z, plen=None, chunk=1 << 24):
     big = int(max(L0.max(), L1.max())) + GAP + 1 if len(W) else 1
     key = P * big + L0
     c = np.maximum(np.searchsorted(key, P * big + L1 + GAP, side="right") - np.arange(len(P)) - 1, 0)
-    it = np.int32 if len(P) < 2 ** 31 else np.int64
-    ia = np.repeat(np.arange(len(P), dtype=it), c)
-    ib = ia + (np.arange(len(ia), dtype=it) - np.repeat((np.cumsum(c) - c).astype(it), c)) + 1
-    same = (L0[ib] - L0[ia]) < MIN_SHIFT
+    del key
     wmax1 = int(W.max()) + 1 if len(W) else 1
-    x, y = W[ia[same]], W[ib[same]]
-    dk = np.unique(np.minimum(x, y) * wmax1 + np.maximum(x, y))
-    dup = np.c_[dk // wmax1, dk % wmax1]
-    ia, ib = ia[~same], ib[~same]
-    key = W[ia] * wmax1 + W[ib]
-    o = np.argsort(key, kind="stable")
-    ia, ib, key = ia[o], ib[o], key[o]
-    gs = groups(key)
-    ng = len(gs) - 1
-    gid = np.repeat(np.arange(ng), np.diff(gs))
-    ga, gb = wi[ia[gs[:-1]]], wi[ib[gs[:-1]]]  # each pair's weefams, as indices
-    tau = np.minimum(ceil[ga], ceil[gb])
-    ok = h[ia] <= tau[gid]
-    nok = np.bincount(gid[ok], minlength=ng)
-    sel = (np.diff(gs) >= MIN_SHARED) & (nok >= MIN_SHARED)
-    m = ok & sel[gid]  # the instances that count
-    gk, d, pk = gid[m], (L0[ib] - L0[ia])[m].astype(np.float64), P[ia][m]
-    o = np.lexsort((d, gk))
-    gk, d, pk = gk[o], d[o], pk[o]
-    gg = groups(gk)
-    sg = gk[gg[:-1]]  # the selected pairs, in pair order
-    dm = np.zeros(ng)
-    dm[sg] = seg_median(d, gg)
-    agree = np.abs(d - dm[gk]) <= TOL
-    share = np.bincount(gk[agree], minlength=ng)[sg] / nok[sg]
     pmax1 = int(P.max()) + 1 if len(P) else 1
-    k = np.bincount(np.unique(gk[agree] * pmax1 + pk[agree]) // pmax1, minlength=ng)[sg]
     # members long enough to hold the other weefam at the offset: each weefam's rows by hash, so the rows below
     # tau are a prefix of its run
     rh = np.lexsort((h, wi))
     uh = np.unique(h)
     ck = wi[rh] * (len(uh) + 1) + np.searchsorted(uh, h[rh])
     start = np.searchsorted(wi[rh], np.arange(len(ids)))
-    tr_ = np.searchsorted(uh, tau[sg], side="right")
 
-    def held(w, shift, other):
-        """Per selected pair, rows of weefam w (below tau) with room for a core of length other at shift."""
+    def held(w, shift, other, tr_):
+        """Per pair, rows of weefam w (below its tau, tr_) with room for a core of length other at shift."""
         cnt = np.searchsorted(ck, w * (len(uh) + 1) + tr_) - start[w]
-        out = np.zeros(len(sg), np.int64)
+        out = np.zeros(len(w), np.int64)
         cs = np.cumsum(cnt)
         lo = 0
-        while lo < len(sg):  # pairs in chunks of about `chunk` expanded rows
+        while lo < len(w):  # pairs in chunks of about `chunk` expanded rows
             hi = max(lo + 1, int(np.searchsorted(cs, (cs[lo - 1] if lo else 0) + chunk, side="right")))
             n = cnt[lo:hi]
             q = np.repeat(np.arange(lo, hi), n)
@@ -129,11 +99,59 @@ def edges(z, plen=None, chunk=1 << 24):
             out[lo:hi] = np.bincount(q[e] - lo, minlength=hi - lo)
             lo = hi
         return out
-    A, B = ga[sg], gb[sg]
-    eA = held(A, dm[sg], clen[B])
-    eB = held(B, -dm[sg], clen[A])
-    E = np.c_[ids[A], ids[B], dm[sg], k, share, np.minimum(k / np.maximum(eA, 1), 1.0),
-              np.minimum(k / np.maximum(eB, 1), 1.0), clen[A], clen[B]].astype(np.float64)
+
+    # a pair's instances all have A's row first, so the pairs are worked in parts by A's weefam, each part about
+    # `part` instances: memory ~100 bytes a part's instance, not every instance at once (stacked weefams: 10^9+)
+    cw = np.cumsum(np.bincount(wi, weights=c, minlength=len(ids)))
+    cuts = np.unique(np.r_[0, np.searchsorted(cw, np.arange(part, cw[-1] if len(cw) else 0, part), side="right"),
+                           len(ids)])
+    Es, dks = [np.zeros((0, 9))], [np.zeros(0, np.int64)]
+    for wa, wb in zip(cuts[:-1], cuts[1:]):
+        r = np.flatnonzero((wi >= wa) & (wi < wb))
+        cr = c[r]
+        it = np.int32 if len(P) < 2 ** 31 else np.int64
+        ia = np.repeat(r.astype(it), cr)
+        ib = ia + (np.arange(len(ia), dtype=np.int64) - np.repeat(np.cumsum(cr) - cr, cr)).astype(it) + 1
+        del r, cr
+        same = (L0[ib] - L0[ia]) < MIN_SHIFT
+        x, y = W[ia[same]], W[ib[same]]
+        dks.append(np.unique(np.minimum(x, y) * wmax1 + np.maximum(x, y)))
+        ia, ib = ia[~same], ib[~same]
+        del same, x, y
+        key = W[ia] * wmax1 + W[ib]
+        o = np.argsort(key, kind="stable")
+        ia, ib, key = ia[o], ib[o], key[o]
+        gs = groups(key)
+        del key, o
+        ng = len(gs) - 1
+        gid = np.repeat(np.arange(ng), np.diff(gs))
+        ga, gb = wi[ia[gs[:-1]]], wi[ib[gs[:-1]]]  # each pair's weefams, as indices
+        tau = np.minimum(ceil[ga], ceil[gb])
+        ok = h[ia] <= tau[gid]
+        nok = np.bincount(gid[ok], minlength=ng)
+        sel = (np.diff(gs) >= MIN_SHARED) & (nok >= MIN_SHARED)
+        m = ok & sel[gid]  # the instances that count
+        gk, d, pk = gid[m], (L0[ib] - L0[ia])[m].astype(np.float64), P[ia][m]
+        del ia, ib, gid, ok, m
+        o = np.lexsort((d, gk))
+        gk, d, pk = gk[o], d[o], pk[o]
+        gg = groups(gk)
+        sg = gk[gg[:-1]]  # the selected pairs, in pair order
+        dm = np.zeros(ng)
+        dm[sg] = seg_median(d, gg)
+        agree = np.abs(d - dm[gk]) <= TOL
+        share = np.bincount(gk[agree], minlength=ng)[sg] / nok[sg]
+        k = np.bincount(np.unique(gk[agree] * pmax1 + pk[agree]) // pmax1, minlength=ng)[sg]
+        del gk, d, pk, agree, o
+        tr_ = np.searchsorted(uh, tau[sg], side="right")
+        A, B = ga[sg], gb[sg]
+        eA = held(A, dm[sg], clen[B], tr_)
+        eB = held(B, -dm[sg], clen[A], tr_)
+        Es.append(np.c_[ids[A], ids[B], dm[sg], k, share, np.minimum(k / np.maximum(eA, 1), 1.0),
+                        np.minimum(k / np.maximum(eB, 1), 1.0), clen[A], clen[B]].astype(np.float64).reshape(-1, 9))
+    E = np.concatenate(Es)
+    dk = np.unique(np.concatenate(dks))
+    dup = np.c_[dk // wmax1, dk % wmax1]
     return E.reshape(-1, 9), dup, (W, P, L0, L1)
 
 
