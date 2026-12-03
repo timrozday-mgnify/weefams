@@ -37,7 +37,13 @@ sets="cluster/all_msa cluster/all_pieces weefam/all_pieces"
 
 link_run() {  # dir src: occurrences and weefams of the run in src, side by side, as propose*.py read a run
     mkdir -p "$1"
-    find "$2/results/search" -name 'occ_*.npz' -exec ln -sf {} "$1/" \;
+    # site.config publishes only weefams.*: SEARCH's occurrences are in work/, as files in the tasks that finished
+    # (later tasks' inputs are symlinks to them; a retried task's name repeats, and ln -sf keeps one)
+    local f n=0
+    while IFS= read -r f; do
+        [[ $(cat "${f%/*}/.exitcode" 2>/dev/null) == 0 ]] && ln -sf "$f" "$1/" && n=$((n + 1))
+    done < <(find "$2/work" -mindepth 3 -maxdepth 3 -type f -name 'occ_*.npz')
+    (( n )) || { echo "no finished SEARCH occ_*.npz under $2/work" >&2; exit 1; }
     ln -sf "$2/results/wcollect/weefams.chain.npz" "$2/results/wcollect/weefams.tsv" "$1/"
 }
 
