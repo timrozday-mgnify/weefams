@@ -13,13 +13,15 @@
 #       STEP=propose sbatch run.sh
 #   ... STEP=global sbatch --cpus-per-task=2 --mem=8G run.sh     (a Nextflow head job: the three runs, one at a time)
 #   ... STEP=report sbatch --cpus-per-task=4 --mem=96G run.sh
+#   ... RUNG=../ladder-dark/rung_m10 STEP=compare sbatch --cpus-per-task=4 --mem=96G run.sh   (A6: the ladder's next
+#       rung against the global runs, over masked.faa's uncovered residues; after report)
 # MASK: a finished weefams.nf run on PROTEINS (results/search/occ_*.npz, results/wcollect/), from one FASTA with no
 # SAMPLE or EXCLUDE: protein ids are then positions in PROTEINS, as propose.py reads them. PROTEINS: two-line FASTA
 # (subset.py's). Settings: NGROUPS=3000 (groups of each kind, spread over the sizes; 0 all), MIN_MEMBERS=10,
 # EXTRA_BITS=5, PREFILTER=d4r>=2 (the k-mer rule a piece pair must pass to be aligned; PREFILTER= for every pair),
 # and PER CHUNKS BATCHES FRAC for the global runs (500000 10 200 0.4, the subset ladder's).
 # Outputs: cluster/ and weefam/ (groups.tsv, candidates.tsv, all_<method>.hmm), masked.faa, global_*/ (a weefams.nf
-# run each), summary.txt. Each step skips what it finished; resubmit to resume.
+# run each), summary.txt, compare_<rung>.txt. Each step skips what it finished; resubmit to resume.
 source ../common.sh
 : "${MASK:?set MASK to the directory of the masking run (results/search/, results/wcollect/)}"
 : "${PROTEINS:?set PROTEINS to the FASTA the masking run searched}"
@@ -32,7 +34,7 @@ py() {  # the container sees only $HOME, $PWD and /tmp unless bound: bind the fi
     for p in "$mask" "$proteins" "$clusters" "$here" "$(realpath "$MASK")" "$(realpath "$PROTEINS")" \
              "$(realpath "$CLUSTERS")"; do t=/$(cut -d/ -f2 <<< "$p"); [[ " ${b[*]-} " == *" $t "* ]] || b+=(-B "$t"); done
     # ponytail: the repository's report scripts over 0.13's (occurrences read file by file); drop at the next image
-    for p in masked.py propose_global.py propose_lite.py; do b+=(-B "$repo/explore/$p:/opt/mgx/explore/$p"); done
+    for p in masked.py propose_global.py propose_lite.py rung_cover.py; do b+=(-B "$repo/explore/$p:/opt/mgx/explore/$p"); done
     "$bin" exec "${b[@]}" "$sif" python "$@"
 }
 mask=$(realpath -s "$MASK") proteins=$(realpath -s "$PROTEINS") clusters=$(realpath -s "$CLUSTERS")
@@ -83,4 +85,14 @@ if [[ ${STEP:-} == report ]]; then
         py /opt/mgx/explore/propose_lite.py --cands "$(dirname "$x")/candidates.tsv" --groups "$(dirname "$x")/groups.tsv" \
             --run "$d/eval" --hmm "$x.hmm" --masked masked.faa
     done | tee summary.txt
+fi
+
+if [[ ${STEP:-} == compare ]]; then
+    : "${RUNG:?set RUNG to the next rung of the ladder (its work/ and results/shards/)}"
+    rung=$(realpath -s "$RUNG") d=$here/compare_$(basename "$RUNG")
+    link_run "$d" "$rung"
+    # its protein ids are its own shards' (offset + index): proteins.json (in work/) and the shards map them to names
+    ln -sf "$(find "$rung/work" -mindepth 3 -maxdepth 3 -name proteins.json | head -1)" "$rung"/results/shards/shard_*.faa "$d/"
+    vs=(); for x in $sets; do vs+=("$here/global_${x//\//_}/eval"); done
+    py /opt/mgx/explore/rung_cover.py --rung "$d" --masked masked.faa --vs "${vs[@]}" | tee "compare_$(basename "$RUNG").txt"
 fi

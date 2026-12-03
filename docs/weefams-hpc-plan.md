@@ -93,7 +93,8 @@ output is; otherwise `sort -k1,1`), members named as in `PROTEINS` (MGYP + digit
 3. `weefams/propose` (hpc/weefams/README.md, "propose"): `STEP=propose`, then `global`, then `report`.
 - **Read in `summary.txt`:** per kind of group, candidates feeding a weefam, residues covered, density (candidates and
   columns a group), and the lite gates' trade-off, now with groups of hundreds of members.
-- **Compare with `rung_m10`:** the residues its weefams cover in proteins `rung_m25` left, against `global_*`'s.
+- **Compare with `rung_m10`** (`STEP=compare RUNG=../ladder-dark/rung_m10`, `explore/rung_cover.py`): the residues
+  its weefams cover of what `rung_m25` left, against `global_*`'s, and what each adds beyond the other.
 
 ## Part B: development, once a library exists
 
