@@ -62,28 +62,29 @@ def shard_names(rung, which):
     return out
 
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--rung", required=True)
-ap.add_argument("--masked", required=True)
-ap.add_argument("--vs", nargs="*", default=[])
-a = ap.parse_args()
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rung", required=True)
+    ap.add_argument("--masked", required=True)
+    ap.add_argument("--vs", nargs="*", default=[])
+    a = ap.parse_args()
 
-names, unc, base = read_masked(a.masked)
-ids = rung_ids(a.rung, {n: i for i, n in enumerate(names)})
-ok = ids >= 0
-if not ok.all():  # the rung searched proteins masked.faa doesn't have: a different input, or stale shards
-    print(f"warning: {(~ok).sum():,} of the rung's {len(ids):,} proteins aren't in {a.masked} (left out), e.g. "
-          f"{', '.join(n.split()[0] for n in shard_names(a.rung, np.flatnonzero(~ok)[:3]))}")
-total = int(unc.sum())
-o = np.sort(ids[ok])
-reach = uncovered_in(unc, base[o], base[o + 1])  # what the rung searched: its proteins' uncovered residues
-S, E = covered(a.rung, base[ids.clip(0)], ok)
-r = uncovered_in(unc, S, E)
-print(f"{Path(a.rung).name}: {ok.sum():,} of masked.faa's {len(names):,} proteins, holding {reach:,} of its "
-      f"{total:,} uncovered residues ({reach / total:.3f}); its weefams cover {r:,} ({r / total:.4f})")
-for v in a.vs:
-    s, e = covered(v, base)
-    x = uncovered_in(unc, s, e)
-    both = uncovered_in(unc, *merge_intervals(np.r_[S, s], np.r_[E, e]))
-    print(f"  {v}: {x:,} ({x / total:.4f}); shared with the rung {r + x - both:,}, beyond it {both - r:,}; "
-          f"together {both / total:.4f}")
+    names, unc, base = read_masked(a.masked)
+    ids = rung_ids(a.rung, {n: i for i, n in enumerate(names)})
+    ok = ids >= 0
+    if not ok.all():  # the rung searched proteins masked.faa doesn't have: a different input, or stale shards
+        print(f"warning: {(~ok).sum():,} of the rung's {len(ids):,} proteins aren't in {a.masked} (left out), e.g. "
+              f"{', '.join(n.split()[0] for n in shard_names(a.rung, np.flatnonzero(~ok)[:3]))}")
+    total = int(unc.sum())
+    o = np.sort(ids[ok])
+    reach = uncovered_in(unc, base[o], base[o + 1])  # what the rung searched: its proteins' uncovered residues
+    S, E = covered(a.rung, base[ids.clip(0)], ok)
+    r = uncovered_in(unc, S, E)
+    print(f"{Path(a.rung).name}: {ok.sum():,} of masked.faa's {len(names):,} proteins, holding {reach:,} of its "
+          f"{total:,} uncovered residues ({reach / total:.3f}); its weefams cover {r:,} ({r / total:.4f})")
+    for v in a.vs:
+        s, e = covered(v, base)
+        x = uncovered_in(unc, s, e)
+        both = uncovered_in(unc, *merge_intervals(np.r_[S, s], np.r_[E, e]))
+        print(f"  {v}: {x:,} ({x / total:.4f}); shared with the rung {r + x - both:,}, beyond it {both - r:,}; "
+              f"together {both / total:.4f}")
