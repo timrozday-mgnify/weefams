@@ -236,8 +236,15 @@ from a row of its first weefam, so the pairs are now worked in parts by that wee
 (~10 GB): identical edges and near-duplicates at parts of 2^26, 1,000 and 1 instances (one weefam a part), 0.48 GB
 peak at 10^5. Not in an image yet: it goes into the next one, as a new image reruns every task of a running ladder.
 
-## Part C on the dark subset (2026-12-03, Codon; image 0.13): invalid, to rerun
+## Part C on the dark subset (2026-12-03, Codon; image 0.13)
 
-The first `hpc/weefams/propose` run took the `pfam` subset's proteins with `ladder-dark`'s mask, which propose.py
-applies by position: its results are void (`weefams-hpc-plan.md` C6). Found by `explore/rung_cover.py` (A6's
-comparison with `rung_m10`), which maps proteins by name. `run.sh` now checks the names first.
+`hpc/weefams/propose` masked by `ladder-dark/rung_m25`; in full in `weefams-hpc-plan.md` C6. A first run took the
+`pfam` subset's proteins with the dark mask, which propose.py applies by position, and measured nothing; found by
+`explore/rung_cover.py`, which maps proteins by name, and `run.sh` now checks the names first.
+- **The ladder's next rung wins:** `rung_m10` covers 20.8 M of the 413.7 M uncovered residues (5.0%) in about
+  1.5 CPU-h; each propose run 0.24–1.25 M. Proposals in 30% groups share two thirds with the rung (0.40 M beyond
+  it); in weefam groups almost nothing (0.24 M beyond). C2 alongside the ladder isn't worth running.
+- **No gate:** 87–89% of 30% groups' candidates feed a weefam (51% in weefam groups); the lightest rule keeps
+  96–97% of the coverage for at most 1 point more.
+- Most uncovered residues are in singletons and small groups (2.77 M of 3.35 M groups are singletons): no in-group
+  proposal reaches them.

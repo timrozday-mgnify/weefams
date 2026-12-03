@@ -367,16 +367,56 @@ covered residues as X, the gated candidates as initial profiles; `search-confide
   held-out members). It bites rarely on the sample's small groups; the HPC's groups are larger, so measure its
   reach on the `dark` subset before relying on it.
 
-### C6. The `dark` subset at HPC scale (2026-12-03, Codon; image 0.13): invalid, to rerun
+### C6. The `dark` subset at HPC scale (2026-12-03, Codon; image 0.13)
 
-The first run's `PROTEINS` was the `pfam` subset's `proteins.faa` (5,001,103 proteins), while `MASK` was
-`ladder-dark/rung_m25`, which searched the `dark` subset's (5,000,000). `propose.py` maps the mask's protein ids by
-position, so the dark weefams' occurrences masked unrelated pfam proteins, and nothing failed (cluster members missing
-from `PROTEINS` are skipped). Its `summary.txt` measures nothing; `run.sh` now refuses unless `PROTEINS`, and
-`masked.faa` once written, hold `MASK`'s input names in order.
+`hpc/weefams/propose` (`propose-dark/`) masked by `ladder-dark/rung_m25`'s accepted weefams: `NGROUPS` 3,000,
+`MIN_MEMBERS` 10, `EXTRA_BITS` 5, `PREFILTER` d4r ≥ 2, every testable candidate through the whole pipeline on
+`masked.faa` (5.0 M proteins, 413.7 M uncovered residues). A first run took the `pfam` subset's proteins with this
+mask, which `propose.py` applies by position, and measured nothing; `run.sh` now refuses unless `PROTEINS` (and
+`masked.faa`) hold `MASK`'s input names in order.
 
-What the `dark` subset holds bears on the rerun: 3.35 M groups, 2.77 M of them singletons; 5,854 of ≥ 25 members
-(the ladder's first rung) and 92,539 of 5–24. Proposing in 30% groups of ≥ 10 members reaches few of its proteins.
+The subset: 3.35 M groups, 2.77 M of them singletons; 5,854 of ≥ 25 members (the ladder's first rung) and 92,539 of
+5–24.
+
+| | 30% groups, msa | 30% groups, pieces | weefam groups, pieces |
+| --- | ---: | ---: | ---: |
+| groups tested (their uncovered residues) | 1,941 (4.38 M) | 1,941 (4.38 M) | 678 (3.08 M, summed) |
+| candidates; past the gate; gated residues | 1,930; 830; 26.3% | 2,725; 767; 27.8% | 3,141; 98; 7.0% |
+| testable candidates | 1,606 | 1,624 | 385 |
+| feeding an accepted weefam (laptop) | 89% (87%) | 87% (91%) | 51% (80%) |
+| weefams (median self-recall) | 2,336 (1.00) | 2,310 (1.00) | 226 (0.93) |
+| uncovered residues covered (of 413.7 M) | 1.25 M (0.30%) | 1.24 M (0.30%) | 0.24 M (0.06%) |
+| of those, outside the candidates' own groups | 11% | 11% | 38% |
+| median members a weefam, share outside its groups | 13, 0.00 | 13, 0.00 | 20, 0.29 |
+| per 100 members with an uncovered segment | 5.4 | 5.5 | 2.5 |
+| columns (per 1,000 uncovered residues of their groups) | 91 k (20.8) | 91 k (20.8) | 22 k (7.3) |
+| proposing, CPU-s | 84 | 63 | 52 |
+
+**Against the ladder's next rung** (`STEP=compare`, `explore/rung_cover.py`): `rung_m10` searched 4.63 M of the
+proteins (96.5% of the uncovered residues: only proteins half covered by `rung_m25` were left out) and its weefams
+cover 20.79 M (5.03%), in about 1.5 CPU-h used (4.0 allocated; WBUILD 0.6, SEARCH 0.5, PBUILD 0.4; no task over 41 s).
+
+| | covered | shared with `rung_m10` | beyond it |
+| --- | ---: | ---: | ---: |
+| 30% groups, msa | 1.25 M | 0.86 M (68%) | 0.40 M |
+| 30% groups, pieces | 1.24 M | 0.85 M (68%) | 0.40 M |
+| weefam groups, pieces | 0.24 M | 0.01 M (3%) | 0.24 M |
+
+- **The next rung is the better step:** 17× any propose run's coverage, for about a CPU-hour and a half.
+- **Proposing in 30% groups repeats the next rung** (two thirds shared): both draw on the same clusters of ≥ 10
+  members, whole-cluster profiles against uncovered stretches. What it adds beyond (0.40 M) is 2% of the rung's gain.
+  Alongside the ladder, C2 isn't worth running.
+- **Weefam groups find what the rung doesn't** (97% beyond it), but little: 0.24 M, 1% of the rung's gain, and only
+  half their candidates feed a weefam. If at all, after the last rung, masked by every rung's weefams.
+- **Little recruitment outside the group** (11% in 30% groups, against the laptop's 70%, which its within-sample
+  clustering inflated). Most of the dark subset's uncovered residues are in singletons and small groups, which no
+  in-group proposal reaches; only recruitment by weefams built elsewhere, or residue clustering (C3d), does.
+- **No gate, confirmed on whole groups:** the gate (fragment recall ≥ 0.5) keeps 44–61% of the coverage; the lightest
+  rule (region recall 0 with ≥ 10 held out) drops 5–7% of candidates and 3–4% of coverage, and moves the share
+  feeding a weefam by at most 1 point.
+- **Not in `summary.txt`:** the k-mer filters' lines and pairs aligned are empty (`propose.py` fills `pairs` and
+  `edges` only with `--features`), and the cluster block prints once per cluster set. The global runs' costs aren't
+  measured here.
 
 ## Open questions
 
