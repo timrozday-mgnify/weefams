@@ -21,13 +21,16 @@ source ../common.sh
 here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.14.sif
 from=$(realpath "$FROM")
 proteins=$(realpath "$(dirname "$PROTEINS")")/$(basename "$PROTEINS")
-if compgen -G "$from/rung_m*/results/tile/weefams.tiled.hmm" >/dev/null; then
-    profiles="$from/rung_m*/results/{tile/weefams.tiled,wcollect/weefams.provisional}.hmm"  # a ladder
-else
-    profiles="$from/results/{tile/weefams.tiled,wcollect/weefams.provisional}.hmm"  # a recruit round
-fi
 dir=$here/$(basename "$from")_s${SAMPLE:-1}
-mkdir -p "$dir"
+mkdir -p "$dir/profiles"
+# every rung's files share two names, which one task can't stage: link them as <rung>.tiled.hmm, <rung>.provisional.hmm
+if compgen -G "$from/rung_m*/results/tile/weefams.tiled.hmm" >/dev/null; then rungs=("$from"/rung_m*)  # a ladder
+else rungs=("$from"); fi  # a recruit round
+for r in "${rungs[@]}"; do
+    ln -sfn "$r/results/tile/weefams.tiled.hmm" "$dir/profiles/$(basename "$r").tiled.hmm"
+    ln -sfn "$r/results/wcollect/weefams.provisional.hmm" "$dir/profiles/$(basename "$r").provisional.hmm"
+done
+profiles="$dir/profiles/*.hmm"
 cd "$dir" && nextflow run "$repo/nextflow/weefams.nf" -c "$here/../site.config" -w work --outdir results -resume \
     --container "$sif" --proteins "$proteins" --profiles "$profiles" --seg_w 100 --vov "${VOV:-0.5}" --prefix "${PREFIX:-wee_b_}" \
     ${SAMPLE:+--sample "$SAMPLE"} --per "${PER:-5000000}" --chunks "${CHUNKS:-10}" --batches "${BATCHES:-200}" \
