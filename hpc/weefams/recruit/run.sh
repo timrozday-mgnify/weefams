@@ -31,8 +31,12 @@ for r in "${rungs[@]}"; do
     ln -sfn "$r/results/wcollect/weefams.provisional.hmm" "$dir/profiles/$(basename "$r").provisional.hmm"
 done
 profiles="$dir/profiles/*.hmm"
+# kfpfam's index holds < 65,536 profiles a chunk: 50,000 a chunk unless CHUNKS is set
+n=$(cat "$dir"/profiles/*.hmm | grep -c '^NAME' || true)
+CHUNKS=${CHUNKS:-$(( n / 50000 + 1 ))}
+echo "$n profiles in $CHUNKS chunks"
 cd "$dir" && nextflow run "$repo/nextflow/weefams.nf" -c "$here/../site.config" -w work --outdir results -resume \
     --container "$sif" --proteins "$proteins" --profiles "$profiles" --seg_w 100 --vov "${VOV:-0.5}" --prefix "${PREFIX:-wee_b_}" \
-    ${SAMPLE:+--sample "$SAMPLE"} --per "${PER:-5000000}" --chunks "${CHUNKS:-10}" --batches "${BATCHES:-200}" \
+    ${SAMPLE:+--sample "$SAMPLE"} --per "${PER:-5000000}" --chunks "$CHUNKS" --batches "${BATCHES:-200}" \
     --frac "${FRAC:-0.002}"
 echo "recruit round done: $dir/results/tile/weefams.tiled.hmm"
