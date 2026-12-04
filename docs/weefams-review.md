@@ -65,7 +65,7 @@ The pfam subset's m25 rung: 266,252 candidates, 33% never built, 99,650 accepted
    - Pfam m25: 97% come from different initial profiles. Different 30% clusters' windows of the same domain stay
      separate weefams over the same residues.
    - The result is up to 24,837 weefams for one family, and a median of 3 cores per protein (90th percentile 17).
-   - R3 (pfam m25's VTREE outputs) shows the tree's overlap rule is the main cause:
+   - R3 (pfam m25's VTREE outputs) traced it to the tree; R4 then showed loosening the overlap rule doesn't help:
      - 15,887 of 33,420 candidate merges failed self-recall (median 3 windows), and 38% of accepted weefams come from
        under a failed merge. That accounts for 24% of the overlapping cross-cluster pairs.
      - The other 76% were never in one candidate. The tree joins them only above the cut, at a median height of 0.998
@@ -129,14 +129,29 @@ The pfam subset's m25 rung: 266,252 candidates, 33% never built, 99,650 accepted
 - **Mask compositional bias before the search, or reject it cheaply before the build.** Finding 2's windows cost
   SEARCH hits, occurrences, builds and (through COVERED) exclusions. A segmasker-style mask on the proteins, or an
   entropy check on a window's member regions before FAMSA, removes them early.
-- **The tree's overlap rule misses out-of-phase homologous windows (R3).** Bottom-k at k 1,000 doesn't change the
-  weefams (k 4,000: +0.2%). The loss is `vov` 0.75: windows of different profiles overlap by 50–75% when their cut
-  offsets differ, and those pairs give no edge. Proposed: `vov` 0.5, so a window links to the out-of-phase windows of
-  another profile. Within-profile edges stay excluded, and the build's 40–100-column trim sets the weefam's extent.
-  This is R4.
-- **Failed merges are the second cause** (24% of the overlapping pairs). Once out-of-phase windows merge, measure
-  again before changing the merge test. One option is to accept a merge that finds its children's held-out members
-  as well as the children do.
+- **The tree's overlap rule is not the lever (R4).** R3 found out-of-phase windows of different profiles overlapping
+  a median 60%, under `vov` 0.75. Rerunning pfam m25 from VTREE at `vov` 0.5 (2026-12-04) changed almost nothing:
+
+  | pfam m25 | `vov` 0.75 | `vov` 0.5 |
+  | --- | ---: | ---: |
+  | candidates tested / built / accepted | 266,252 / 177,827 / 99,650 | 260,954 / 172,790 / 95,538 |
+  | proteins with a training core | 1,288,144 | 1,265,693 |
+  | redundancy (core residues over covered residues) | 5.84 | 5.90 |
+  | overlapping cross-profile weefam pairs (same 5,000 proteins) | 347,923 | 353,670 |
+  | accepted weefams spanning ≥ 2 profiles | 0.340 | 0.308 |
+  | cores inside one domain / across two | 0.606 / 0.041 | 0.621 / 0.041 |
+  | weefams ≥ 0.9 pure / mostly across two domains | 0.771 / 0.016 | 0.778 / 0.014 |
+  | candidate windows p99 / max | 17 / 1,237 | 17 / 1,281 |
+  | chains of ≥ 2 weefams in one family | 0.836 | 0.853 |
+  | VTREE time / peak memory | 9 m / 103.5 GB | 12 m / 103.5 GB |
+
+  - Out-of-phase windows didn't chain into long nodes (candidate size unchanged), and purity held.
+  - But the homologous windows stay apart: the tree joins them, if at all, above the 0.95 cut (R3: median height
+    0.998). Their member sets are too different (member Jaccard median 0.105) for one candidate, at either `vov`.
+  - Keep `vov` 0.75 (cheaper VTREE). The redundancy is removed after acceptance instead (Tiling, below).
+  - The rerun's SEARCH didn't come from the cache (110 tasks ran again); its results match the rung's.
+- **Failed merges are the second cause** (24% of the overlapping pairs). One option is to accept a merge that finds
+  its children's held-out members as well as the children do; it matters less once tiling removes the overlap.
 
 ### Keeping sub-par weefams provisionally, to recruit more members
 
@@ -158,7 +173,7 @@ Worth doing, but only for the class that can improve, and only with a recruiting
   - Near-misses with few held-out members (dark, recall 0.2–0.5, median 5–11) are where more members could change
     the verdict: about 12,500 candidates on dark.
   - Pfam's near-misses already have hundreds of held-out members, so more members won't change their recall.
-    They are diverse homologues: R4's merges, and then the merge test, are what serve them.
+    They are diverse homologues that the tree doesn't merge (R4); tiling handles their overlap.
   - Recall 0 with a biased composition (finding 2) never improves; drop it.
 - **Rules if done:**
   - A provisional weefam joins the next search as a profile, so it recruits.
@@ -182,8 +197,13 @@ Worth doing, but only for the class that can improve, and only with a recruiting
 - **Chains are the counting unit.** 84% of multi-weefam chains on pfam stay within one family. They join one
   profile's neighbouring windows (dark's main redundancy) but not homologous windows of different profiles: that is
   the vertical tree's job, and finding 4 is the tree's shortfall, not CHAIN's.
-- **Tile along chains:** keep a non-redundant set of weefams per chain. On dark that removes most of the redundancy
-  (68% same-profile); on pfam the tree's fix (`vov` 0.5, R4) does.
+- **Tile across all accepted weefams, not per chain.** Chains hold one profile's neighbouring windows (dark's main
+  redundancy) but not the homologous windows of different profiles (pfam's), and R4 shows the tree won't join those.
+  - Rule tried on pfam m25 at `vov` 0.5 (50,000 sampled proteins): a training core is redundant if a core of a weefam
+    with more cores covers at least half of it.
+  - Only 15.7% of cores survive (the inverse of redundancy 5.9). Of the weefams seen, 18% keep at least half their
+    sampled cores and 65% keep none.
+  - So tiling would drop roughly four fifths of pfam's weefams. Whether that loses read recall is R5.
 - **Cost:** CHAIN in parts (≤ 10 GB) is ready for the next image.
 - **Across rungs,** chains can't link (later rungs exclude the proteins); that waits for B3, as planned.
 
@@ -192,7 +212,7 @@ Worth doing, but only for the class that can improve, and only with a recruiting
 - **Not run yet.** The pfam subset says what to expect from windows of homologous profiles: weefams stay inside
   domains (finding 3), so crude 50-column windows with context don't need smarter cut points to respect boundaries.
 - **The risk is redundancy, not boundaries.** Pfam windows on top of 30% clusters' windows would stack further
-  homologous windows over the same residues (finding 4). Fix the tree's overlap rule (R4) before C1.
+  homologous windows over the same residues (finding 4). The tree won't merge them (R4), so C1 needs tiling first.
 - **Large diverse families pass** when not biased (finding 2), so C1 needn't fear the large-candidate failure seen
   before R1.
 
@@ -205,28 +225,24 @@ reaches.
 ## The method proposed for full scale
 
 1. **Profiles:** 30% clusters in a ladder by size, from ≥ 1,000 down to ≥ 3, each rung sized
-   by its search cost; Pfam windows (C1) as rung 0 after R4.
+   by its search cost; Pfam windows (C1) as rung 0 once tiling is in place.
 2. **Mask** compositionally biased regions before the search.
 3. **Exclusion:** proteins half covered by accepted weefams' occurrences only.
 4. **Search:** unchanged (kfpfam r999, the Viterbi call, HMMER).
-5. **Tree:** bottom-k at k 1,000, vertical overlap `vov` 0.5 (R4).
+5. **Tree:** bottom-k at k 1,000, vertical overlap `vov` 0.75 (unchanged; R4).
 6. **Build:** single windows of fewer than about 20 members tested by leave-one-out (at most 5 builds), larger ones by
    the held-out half; merges as now; near-misses with few members kept provisionally if a recruiting search
    is added.
-7. **Tile:** per chain, a non-redundant set of weefams; chains are the counting unit.
+7. **Tile:** across all accepted weefams, drop those whose cores larger weefams cover (if R5 shows no read-recall
+   loss); chains of the kept weefams are the counting unit.
 8. **Stop:** a rung, or a Part C level, when newly matched proteins per CPU-h fall below a set rate.
 
 ## Results needed
 
-R1–R3 and the m3 trial are done (above). Next:
+R1–R4 and the m3 trial are done (above). Next:
 
-**R4. The tree at `vov` 0.5 on `ladder-pfam` rung m25.**
-- VTREE now takes `--vov` (Nextflow `--vov`, default 0.75).
-- `hpc/weefams/vov/run.sh` reruns a finished rung from VTREE in its own directory, reusing the rung's Nextflow cache
-  and `work/`. It mounts the repository's `phase4/` over the image's, until image 0.14.
-- Read:
-  - weefams and their redundancy;
-  - the share of overlapping cross-cluster pairs left;
-  - Pfam purity and the share across two domains, which must stay low;
-  - candidate size in windows: out-of-phase windows can chain one profile's neighbouring windows into one node;
-  - VTREE's time and memory.
+**R5. Does tiling lose recall?** On pfam m25 (`vov` 0.75 or 0.5), for each weefam tiling would drop, score its
+held-out members' fragments with the weefams that cover its cores, at their own cuts.
+- Local, from `weefams.chain.npz` and the HMMs (WBUILD's outputs for the accepted weefams, not yet downloaded).
+- The share of held-out members only the dropped weefam finds is the recall tiling costs. If it is small, tile; if
+  not, raise the overlap needed to drop one, or keep the dropped weefams for search but not for counting.
