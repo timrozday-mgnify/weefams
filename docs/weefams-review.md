@@ -213,11 +213,24 @@ with its two children as WBUILD would (merge recall reproduced exactly). On the 
 - **Accepting a merge costs little on dark.** Its children would find 0.03 more of its held-out fragments (best of
   the two per merge: 0.833 against 0.788). The loss sits in the weak merges: of those under 0.7 recall (30%), the
   children do ≥ 0.1 better in 24%; above 0.7, in 6%.
-- **Pfam's merges are larger and weaker** (55% under 0.7), so the loss there is likely larger; R6 measures it.
-- **Proposed if R6 shows a loss:** when a merge passes with recall < 0.7, build its children too and keep
-  whichever (the merge, or its accepted children) finds more of the merge's held-out fragments. That costs two
-  builds for each weak merge (on pfam about 18,600, against 178,000 builds now). TILE then removes whatever
-  overlap the kept children add.
+- **R6, pfam m25 (2026-12-04):** the same test on 300 accepted and 279 failed merges from build batches 0–9
+  (windows p50 3, p90 12; recall reproduced exactly) gives the same picture:
+
+  | pfam m25 | accepted merges | failed merges |
+  | --- | ---: | ---: |
+  | the merge's recall (by member) | 0.760 | 0.217 |
+  | its accepted children's together | 0.797 | 0.174 |
+  | children accepted: none / one / both | 0% / 16% / 84% | 68% / 25% / 6% |
+
+  By the merge's own recall, the children do ≥ 0.1 better in 19% of merges under 0.6, 13–14% at 0.6–0.8, and none
+  at ≥ 0.8; keeping the better of the two would gain 0.05–0.06 below 0.8 and 0.02 above.
+- **Proposed: compare weak merges with their children.** When a merge passes with recall < 0.8, build its children
+  too and keep whichever (the merge, or its accepted children) finds more of the merge's held-out fragments.
+  - Gain on accepted merges' members: 0.032 on pfam, 0.033 on dark (comparing every merge: 0.040, 0.041; at < 0.7:
+    0.021, 0.022).
+  - Cost: two builds for each weak merge, 56% of pfam's (dark 45%): about 38,000 builds on pfam against 178,000
+    now (+21% WBUILD).
+  - TILE then removes whatever overlap the kept children add.
 - **Otherwise fit for purpose.** The height cut and the absolute test sort merges well; the tree's weakness is
   the merges it never proposes (R3, R4), which TILE now handles from the other side.
 
@@ -300,7 +313,7 @@ reaches.
 4. **Search:** unchanged (kfpfam r999, the Viterbi call, HMMER).
 5. **Tree:** bottom-k at k 1,000, vertical overlap `vov` 0.75 (unchanged; R4).
 6. **Build:** single windows of fewer than about 20 members tested by leave-one-out (at most 5 builds), larger ones by
-   the held-out half; merges as now; near-misses with few members kept provisionally if a recruiting search
+   the held-out half; a merge passing under 0.8 compared with its children, the better kept (R6); near-misses with few members kept provisionally if a recruiting search
    is added.
 7. **Tile:** across all accepted weefams, drop one whose cores larger weefams cover only if those miss < 10% of its
    held-out fragments (R5: about half the weefams go, 1.8% of their recall); chains of the kept weefams are the
@@ -309,11 +322,5 @@ reaches.
 
 ## Results needed
 
-R1–R5, TILE and the m3 trial are done (above). Next:
-
-**R6. Merges against their children on pfam m25.** `explore/merge_review.py` on pfam's tree (already here:
-`vtree-pfam/`) and the members of a few build batches (WEXTRACT's `wmembers_<shard>_<b>.pkl`, b 0–9). Read: the share
-of accepted merges whose children do ≥ 0.1 better, by merge recall band.
-
-Then B1 (reads) on the kept weefams. TILE runs on a finished rung by
+R1–R6, TILE and the m3 trial are done (above). Next: B1 (reads) on the kept weefams. TILE runs on a finished rung by
 resuming it (the stages before are cached) with the repository's `phase4/` mounted over image 0.13's, until 0.14.
