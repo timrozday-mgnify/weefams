@@ -1,7 +1,7 @@
 """WBUILD rerun on chosen candidates, from a rung's WBUILD inputs (docs/weefams-review.md, R1).
 
   python explore/wbuild_review.py large --run DIR --tsv weefams.tsv [--n 150]   # why large single windows fail
-  python explore/wbuild_review.py small --run DIR --tsv weefams.tsv [--n 1000]  # never-built candidates, LOO test
+  python explore/wbuild_review.py small --run DIR --tsv weefams.tsv [--n 1000 --min 5]  # never-built candidates, LOO test
   python explore/wbuild_review.py calib --run DIR --tsv weefams.tsv [--n 400]   # LOO on 8 members vs the full test
 
 DIR holds vtree.pkl, wnodes.npy, wsample.npz and one run's wmembers_<shard>_<batch>.pkl (symlinks will do); --tsv is
@@ -180,6 +180,7 @@ def main():
     ap.add_argument("--run", required=True)
     ap.add_argument("--tsv", required=True)
     ap.add_argument("--n", type=int, default=0)
+    ap.add_argument("--min", type=int, default=5, help="small: members a never-built candidate needs")
     ap.add_argument("--procs", type=int, default=10)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -192,7 +193,7 @@ def main():
     if a.what == "large":
         pick = [r for r in rows if int(r["test"]) > 99]
     elif a.what == "small":
-        pick = [r for r in rows if r["M"] == "0" and int(r["train"]) + int(r["test"]) >= 5]
+        pick = [r for r in rows if r["M"] == "0" and int(r["train"]) + int(r["test"]) >= a.min]
     else:
         pick = [r for r in rows if r["M"] != "0" and 10 <= int(r["test"]) <= 99]
     if a.n and len(pick) > a.n:

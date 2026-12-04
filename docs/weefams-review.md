@@ -65,8 +65,16 @@ The pfam subset's m25 rung: 266,252 candidates, 33% never built, 99,650 accepted
    - Pfam m25: 97% come from different initial profiles. Different 30% clusters' windows of the same domain stay
      separate weefams over the same residues.
    - The result is up to 24,837 weefams for one family, and a median of 3 cores per protein (90th percentile 17).
-   - Either the tree doesn't join these windows, or their merges fail self-recall and fall back to the children.
-     `weefams.tsv` doesn't record rejected merges, so it can't tell which (R3).
+   - R3 (pfam m25's VTREE outputs) shows the tree's overlap rule is the main cause:
+     - 15,887 of 33,420 candidate merges failed self-recall (median 3 windows), and 38% of accepted weefams come from
+       under a failed merge. That accounts for 24% of the overlapping cross-cluster pairs.
+     - The other 76% were never in one candidate. The tree joins them only above the cut, at a median height of 0.998
+       (a similarity near zero).
+     - The windows do share proteins (member Jaccard median 0.105, on 1,500 sampled pairs), but on those proteins
+       their member spans overlap a median 60% of the shorter span, and only 38% reach the 75% a vertical edge
+       needs (`vov` 0.75). Each profile is cut at its own offsets (50 columns, step 25), so a window of one cluster
+       typically half-overlaps two windows of another, and neither counts.
+     - `weefams.tsv` doesn't record failed merges; the counts came from comparing `wnodes.npy` with it.
 5. **Chains mostly stay within one family.** Pfam m25 has 69,382 chains, 9,557 of them with ≥ 2 weefams; 84% of those
    have one Pfam family. A family spans a median of 3 chains (90th percentile 20, at most 20,506), which is the same
    unmerged redundancy seen from the chain side.
@@ -85,9 +93,18 @@ The pfam subset's m25 rung: 266,252 candidates, 33% never built, 99,650 accepted
   ladder starts high (≥ 1,000 was the earlier estimate) and steps down while newly matched proteins per CPU-h stay
   above a set rate.
 - **m5 is worth it only with finding 1's build.** It would then add about twice what it adds now.
-- **m3 needs a trial first.** With leave-one-out, 3 members build from 2, and 5-member windows pass 72% while the
-  smallest group measured is 5. Run one m3 rung on dark after the change and read its gain in proteins per CPU-h
-  before adopting it.
+- **m3 pays with leave-one-out** (an m3 rung on dark after m5, 2026-12-04):
+  - The rung took 3.2 CPU-h: PBUILD 1.5, SEARCH 1.4.
+  - It tested 686,294 candidates and built 0.7% of them, giving 2,405 weefams. 353,344 candidates have at most
+    2 members, which no test can use.
+  - Leave-one-out on 3,000 of the never-built candidates with ≥ 3 members passes 71% (68% at 3 members, 81% at 4),
+    with models at the 40-column floor.
+  - Estimate: 134,432 profiles with such windows and no accepted weefam, 3.4 members each, 71% passing. That is about
+    0.33 M proteins (+6.6 points).
+  - With m5's +4.7 points, the dark subset would go from 14.3% to roughly a quarter of its proteins matched. That is
+    an upper estimate: m3's pool shrinks once m5 builds its small windows.
+  - Adopt it with two checks: leave-one-out's cost on m3's 319,301 eligible windows (3–4 builds each), and whether
+    weefams of 3 proteins find reads (B1).
 - **COVERED should count accepted weefams only.** It counts every SEARCH occurrence, so 0.7% of the dark proteins
   (about 35 k) were excluded from later rungs on rejected weefams' hits. Finding 2's compositionally biased windows
   are the likely source: they hit many proteins and are all rejected.
@@ -102,11 +119,14 @@ The pfam subset's m25 rung: 266,252 candidates, 33% never built, 99,650 accepted
 - **Mask compositional bias before the search, or reject it cheaply before the build.** Finding 2's windows cost
   SEARCH hits, occurrences, builds and (through COVERED) exclusions. A segmasker-style mask on the proteins, or an
   entropy check on a window's member regions before FAMSA, removes them early.
-- **The tree on stacked families needs R3.** Bottom-k at k 1,000 doesn't change the weefams (k 4,000: +0.2%), but
-  finding 4 shows homologous windows of different clusters left apart. If the merges fail self-recall, the test is too
-  strict for merges of diverse homologues (for example, accept a merge whose children's held-out members it finds as
-  well as the children do). If the tree doesn't propose them, the 0.95 height cut or the Jaccard over bottom-k
-  samples is the cause.
+- **The tree's overlap rule misses out-of-phase homologous windows (R3).** Bottom-k at k 1,000 doesn't change the
+  weefams (k 4,000: +0.2%). The loss is `vov` 0.75: windows of different profiles overlap by 50–75% when their cut
+  offsets differ, and those pairs give no edge. Proposed: `vov` 0.5, so a window links to the out-of-phase windows of
+  another profile. Within-profile edges stay excluded, and the build's 40–100-column trim sets the weefam's extent.
+  This is R4.
+- **Failed merges are the second cause** (24% of the overlapping pairs). Once out-of-phase windows merge, measure
+  again before changing the merge test. One option is to accept a merge that finds its children's held-out members
+  as well as the children do.
 
 ### Keeping sub-par weefams provisionally, to recruit more members
 
@@ -128,7 +148,7 @@ Worth doing, but only for the class that can improve, and only with a recruiting
   - Near-misses with few held-out members (dark, recall 0.2–0.5, median 5–11) are where more members could change
     the verdict: about 12,500 candidates on dark.
   - Pfam's near-misses already have hundreds of held-out members, so more members won't change their recall.
-    They are diverse homologues, and R3 decides whether a looser merge rule or subgroups serve them better.
+    They are diverse homologues: R4's merges, and then the merge test, are what serve them.
   - Recall 0 with a biased composition (finding 2) never improves; drop it.
 - **Rules if done:**
   - A provisional weefam joins the next search as a profile, so it recruits.
@@ -153,7 +173,7 @@ Worth doing, but only for the class that can improve, and only with a recruiting
   profile's neighbouring windows (dark's main redundancy) but not homologous windows of different profiles: that is
   the vertical tree's job, and finding 4 is the tree's shortfall, not CHAIN's.
 - **Tile along chains:** keep a non-redundant set of weefams per chain. On dark that removes most of the redundancy
-  (68% same-profile); on pfam only R3's fix does.
+  (68% same-profile); on pfam the tree's fix (`vov` 0.5, R4) does.
 - **Cost:** CHAIN in parts (≤ 10 GB) is ready for the next image.
 - **Across rungs,** chains can't link (later rungs exclude the proteins); that waits for B3, as planned.
 
@@ -162,7 +182,7 @@ Worth doing, but only for the class that can improve, and only with a recruiting
 - **Not run yet.** The pfam subset says what to expect from windows of homologous profiles: weefams stay inside
   domains (finding 3), so crude 50-column windows with context don't need smarter cut points to respect boundaries.
 - **The risk is redundancy, not boundaries.** Pfam windows on top of 30% clusters' windows would stack further
-  homologous windows over the same residues (finding 4). Settle R3 before C1.
+  homologous windows over the same residues (finding 4). Fix the tree's overlap rule (R4) before C1.
 - **Large diverse families pass** when not biased (finding 2), so C1 needn't fear the large-candidate failure seen
   before R1.
 
@@ -174,29 +194,29 @@ reaches.
 
 ## The method proposed for full scale
 
-1. **Profiles:** 30% clusters in a ladder by size, from ≥ 1,000 down to ≥ 5 (≥ 3 if the trial pays), each rung sized
-   by its search cost; Pfam windows (C1) as rung 0 after R3.
+1. **Profiles:** 30% clusters in a ladder by size, from ≥ 1,000 down to ≥ 3, each rung sized
+   by its search cost; Pfam windows (C1) as rung 0 after R4.
 2. **Mask** compositionally biased regions before the search.
 3. **Exclusion:** proteins half covered by accepted weefams' occurrences only.
 4. **Search:** unchanged (kfpfam r999, the Viterbi call, HMMER).
-5. **Tree:** bottom-k at k 1,000, with the merge rule settled by R3.
+5. **Tree:** bottom-k at k 1,000, vertical overlap `vov` 0.5 (R4).
 6. **Build:** single windows of fewer than about 20 members tested by leave-one-out (at most 5 builds), larger ones by
-   the held-out half; merges as R3 decides; near-misses with few members kept provisionally if a recruiting search
+   the held-out half; merges as now; near-misses with few members kept provisionally if a recruiting search
    is added.
 7. **Tile:** per chain, a non-redundant set of weefams; chains are the counting unit.
 8. **Stop:** a rung, or a Part C level, when newly matched proteins per CPU-h fall below a set rate.
 
 ## Results needed
 
-**R3. Why homologous windows of different clusters stay apart (`ladder-pfam`, rung m25).** VTREE's outputs, to find
-which candidates were merges that failed self-recall, and the tree's heights between the windows of one family:
+R1–R3 and the m3 trial are done (above). Next:
 
-```bash
-cd <runs>/weefams/ladder-pfam && find rung_m25/work -mindepth 3 -maxdepth 3 -type f \( -name vtree.pkl -o -name wnodes.npy -o -name wsample.npz \) | xargs ls -la
-```
-
-```bash
-cd <runs>/weefams/ladder-pfam && tar czf vtree-pfam.tar.gz $(find rung_m25/work -mindepth 3 -maxdepth 3 -type f \( -name vtree.pkl -o -name wnodes.npy -o -name wsample.npz \))
-```
-
-If the listing shows two runs (k 1,000 and k 4,000), the tar takes both; the local check tells them apart.
+**R4. The tree at `vov` 0.5 on `ladder-pfam` rung m25.**
+- VTREE now takes `--vov` (Nextflow `--vov`, default 0.75).
+- `hpc/weefams/vov/run.sh` reruns a finished rung from VTREE in its own directory, reusing the rung's Nextflow cache
+  and `work/`. It mounts the repository's `phase4/` over the image's, until image 0.14.
+- Read:
+  - weefams and their redundancy;
+  - the share of overlapping cross-cluster pairs left;
+  - Pfam purity and the share across two domains, which must stay low;
+  - candidate size in windows: out-of-phase windows can chain one profile's neighbouring windows into one node;
+  - VTREE's time and memory.

@@ -495,7 +495,7 @@ def vtree(a):
     tp = tree_proteins(prot) if prot.dtype != np.uint32 else prot
     print(f"vtree: {len(win):,} occurrences loaded, {time.time() - t0:.0f} s", flush=True)
     merges, sj = segjoin.tree(win, tp, n, frac=1.0, floor=sp.FLOOR, lo=lo, hi=hi, prof_of_seg=seg_prof,
-                              threads=PROCS, k=a.tree_k)
+                              threads=PROCS, k=a.tree_k, vov=a.vov)
     del lo, hi
     print(f"vtree: tree {sj}, {time.time() - t0:.0f} s", flush=True)
     ann = segjoin.annotate(merges, win, tp, seg_prof)
@@ -1039,6 +1039,7 @@ def main():
     p = sub.add_parser("vtree")
     p.add_argument("--dir", required=True)
     p.add_argument("--hcut", type=float, default=wf.HCUT)
+    p.add_argument("--vov", type=float, default=0.75, help="vertical edge: windows of different profiles overlapping >= vov of the shorter")
     p.add_argument("--tree-k", type=int, default=TREE_K, help="bottom-k proteins per window in the tree (0: all)")
     p = sub.add_parser("wextract")
     p.add_argument("--shard", type=int, required=True)
