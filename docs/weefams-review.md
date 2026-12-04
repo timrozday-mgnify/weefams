@@ -105,9 +105,19 @@ The pfam subset's m25 rung: 266,252 candidates, 33% never built, 99,650 accepted
     an upper estimate: m3's pool shrinks once m5 builds its small windows.
   - Adopt it with two checks: leave-one-out's cost on m3's 319,301 eligible windows (3–4 builds each), and whether
     weefams of 3 proteins find reads (B1).
-- **COVERED should count accepted weefams only.** It counts every SEARCH occurrence, so 0.7% of the dark proteins
-  (about 35 k) were excluded from later rungs on rejected weefams' hits. Finding 2's compositionally biased windows
-  are the likely source: they hit many proteins and are all rejected.
+- **COVERED must count accepted weefams only: it is the ladder's biggest loss.** It counts every SEARCH occurrence,
+  including those of candidates never built or rejected. On dark (`STEP=ladder` with m3):
+
+  | after | searched next | matched | excluded but not matched |
+  | --- | ---: | ---: | ---: |
+  | m25 | 0.925 | 0.068 | 0.007 |
+  | m10 | 0.858 | 0.121 | 0.021 |
+  | m5 | 0.767 | 0.143 | 0.090 |
+  | m3 | | 0.149 | |
+
+  By m3, 9% of the proteins (about 450 k) had been left out of the search without any weefam matching them. Most
+  of that came at m5, whose candidates were 94% never built. Those proteins are the members of the small clusters
+  that finding 1's build would have used. m3 as built added 0.6 points.
 
 ### Scoring candidates: the tree and self-recall
 
