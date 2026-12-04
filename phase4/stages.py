@@ -570,9 +570,15 @@ def _leaves(x, n, ann):
     return out
 
 
-def _weefam(x):
-    """Build, cut and test the weefam of node x. Returns ((row dict, hmm or None, chaining data), None), or
-    (None, (left, right)) if x is a merge that fails self-recall: its children are tried instead."""
+def _region(m, pad):
+    """A member's sequence with pad residues a side (within the stored segment), and its span in it."""
+    s0, sq = W_G["seq"][m[0]][:2]
+    a0 = max(m[1] - pad, s0)
+    return sq[a0 - s0:m[2] + pad - s0 + 1], m[1] - a0 + 1, m[2] - a0 + 1
+
+
+def _node(x):
+    """Node x's members (the union's bottom-k), split, and if there are enough, its weefam built, cut and tested."""
     G = W_G
     n, ann = G["n"], G["ann"]
     wins = _leaves(x, n, ann)
@@ -584,24 +590,49 @@ def _weefam(x):
     rows = rows[hs <= u[min(len(u), wf.K_MEMBERS) - 1]] if len(u) else rows  # bottom-k of the union
     est = wf.kmv(u, wf.K_MEMBERS) if len(u) >= wf.K_MEMBERS or tau >= 2.0 ** 53 else len(u) / (tau / 2.0 ** 53)
     mem = wf.group_members(rows)
-    tr = [m for m in mem if wf.is_train(m[0])]
-    te = [m for m in mem if not wf.is_train(m[0])]
+    r = {"wins": wins, "est": est, "tr": [m for m in mem if wf.is_train(m[0])],
+         "te": [m for m in mem if not wf.is_train(m[0])], "hmm": None}
+    if len(r["tr"]) >= wf.MIN_TRAIN and len(r["te"]):
+        r["hmm"], r["spans"] = wf.build_trim([_region(m, wf.CONTEXT)[0] for m in r["tr"]], by="re", width=wf.WIDTH,
+                                             ere=wf.ERE, spans=True)
+        r["frags"] = wf.read_fragments([_region(m, st.W // 2) for m in r["te"]])
+        r["sc"] = wf.region_scores(r["hmm"], r["frags"])
+        e = r["hmm"].evalue_parameters
+        r["cut"] = wf.e_cut(e.f_lambda, e.f_tau, z=G["z"])
+        r["recall"] = float((r["sc"] >= r["cut"]).mean())
+    return r
+
+
+def _children_win(x, r):
+    """A merge passing below MERGE_CMP: do its two children, each accepted on its own held-out members, together
+    find more of its held-out fragments than it does? (They are then tried in its place, as after a failure.)"""
+    n, ann = W_G["n"], W_G["ann"]
+    found = np.zeros(len(r["frags"]), bool)
+    for k in (int(ann["left"][x - n]), int(ann["right"][x - n])):
+        c = _node(k)
+        if c["hmm"] is not None and c["recall"] >= wf.SELF_MIN:
+            found |= wf.region_scores(c["hmm"], r["frags"]) >= c["cut"]
+    return found.mean() > r["recall"]
+
+
+def _weefam(x):
+    """Build, cut and test the weefam of node x. Returns ((row dict, hmm or None, chaining data), None), or
+    (None, (left, right)) if x is a merge that fails self-recall, or (row dict, (left, right)) if it passes below
+    MERGE_CMP and its children do better: its children are tried instead."""
+    G = W_G
+    n, ann = G["n"], G["ann"]
+    r = _node(x)
+    wins, tr, te = r["wins"], r["tr"], r["te"]
     info = {"node": int(x), "windows": len(wins), "profiles": len({int(G["seg_prof"][w]) for w in wins}),
-            "members_est": round(est), "train": len(tr), "test": len(te),
+            "members_est": round(r["est"]), "train": len(tr), "test": len(te),
             "M": 0, "cut": float("nan"), "fp_expected": float("nan"), "recall": float("nan"), "accepted": False}
     out = chain = None
-    if len(tr) >= wf.MIN_TRAIN and len(te):
-        def region(m, pad):
-            s0, sq = G["seq"][m[0]][:2]
-            a0 = max(m[1] - pad, s0)
-            return sq[a0 - s0:m[2] + pad - s0 + 1], m[1] - a0 + 1, m[2] - a0 + 1
-        hmm, spans = wf.build_trim([region(m, wf.CONTEXT)[0] for m in tr], by="re", width=wf.WIDTH, ere=wf.ERE,
-                                   spans=True)
-        sc = wf.region_scores(hmm, wf.read_fragments([region(m, st.W // 2) for m in te]))
-        e = hmm.evalue_parameters
-        cut, fp = wf.e_cut(e.f_lambda, e.f_tau, z=G["z"]), wf.E_CUT
-        rec = float((sc >= cut).mean())
-        info.update(M=hmm.M, cut=cut, fp_expected=fp, recall=rec, accepted=rec >= wf.SELF_MIN)
+    if r["hmm"] is not None:
+        hmm, cut, rec = r["hmm"], r["cut"], r["recall"]
+        info.update(M=hmm.M, cut=cut, fp_expected=wf.E_CUT, recall=rec, accepted=rec >= wf.SELF_MIN)
+        kids = (int(ann["left"][x - n]), int(ann["right"][x - n])) if x >= n else None
+        if kids and info["accepted"] and rec < wf.MERGE_CMP and _children_win(x, r):
+            return info, kids  # ponytail: children rebuilt in their own tasks; pass them on if costly
         hmm.name = f"{W_G.get('prefix', 'wee')}{x}"
         hmm.description = (f"weefam node {x}: {len(wins)} windows, {info['profiles']} profiles, "
                            f"~{info['members_est']} members; self-recall {rec:.2f} at cut {cut:.2f}")
@@ -610,10 +641,10 @@ def _weefam(x):
         # chaining data: every sampled member, the training members' residues under the weefam's columns
         # (protein coordinates), the held-out members' read-fragment scores; and the node's windows
         base = [max(m[1] - wf.CONTEXT, G["seq"][m[0]][0]) - 1 for m in tr]
-        core = [(b + s0, b + s1) if s0 else (-1, -1) for b, (s0, s1) in zip(base, spans)]
+        core = [(b + s0, b + s1) if s0 else (-1, -1) for b, (s0, s1) in zip(base, r["spans"])]
         plen = [G["seq"][m[0]][2] if len(G["seq"][m[0]]) > 2 else -1 for m in tr + te]
-        chain = {"members": [(x, m[0], m[1], m[2], c0, c1, 1, np.nan, n) for m, (c0, c1), n in zip(tr, core, plen)]
-                 + [(x, m[0], m[1], m[2], -1, -1, 0, float(v), n) for m, v, n in zip(te, sc, plen[len(tr):])],
+        chain = {"members": [(x, m[0], m[1], m[2], c0, c1, 1, np.nan, n_) for m, (c0, c1), n_ in zip(tr, core, plen)]
+                 + [(x, m[0], m[1], m[2], -1, -1, 0, float(v), n_) for m, v, n_ in zip(te, r["sc"], plen[len(tr):])],
                  "windows": [(x, w) for w in wins]}
     if not info["accepted"] and x >= n:  # merge rejected: its children are tried instead (wbuild queues them)
         return None, (int(ann["left"][x - n]), int(ann["right"][x - n]))
@@ -700,7 +731,9 @@ def wbuild(a):
     write_chain(d / f"weefams_{a.batch}.chain.npz", [r for r in res if r[0]["accepted"]], t.get("win_cols"),
                 t["seg_prof"])
     acc = sum(r[0]["accepted"] for r in res)
-    print(f"wbuild b{a.batch}: {len(nodes):,} candidates -> {len(res):,} tested, {acc:,} weefams accepted")
+    gave_way = sum(r is not None and kids is not None for r, kids in done.values())
+    print(f"wbuild b{a.batch}: {len(nodes):,} candidates -> {len(res):,} tested, {acc:,} weefams accepted; "
+          f"{gave_way:,} merges gave way to their children")
 
 
 def wcollect(a):

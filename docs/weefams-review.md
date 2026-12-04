@@ -231,6 +231,13 @@ with its two children as WBUILD would (merge recall reproduced exactly). On the 
   - Cost: two builds for each weak merge, 56% of pfam's (dark 45%): about 38,000 builds on pfam against 178,000
     now (+21% WBUILD).
   - TILE then removes whatever overlap the kept children add.
+- **Implemented in WBUILD** (`MERGE_CMP` 0.8 in `phase4/weefams.py`): a merge passing below it builds its two
+  children; if those accepted on their own held-out members together find more of its held-out fragments, it gives
+  way and they are tried in its place, as after a failure (so a child that is itself a weak merge is compared in
+  turn). The merge leaves no row; WBUILD's log counts them.
+  - Check on dark m25 build batches 0–3 (old code against new): the old reproduces production exactly; every row
+    outside the replaced merges is identical; 12 merges (recall 0.50–0.77) gave way, and their children added 40
+    accepted weefams (median recall 0.85).
 - **Otherwise fit for purpose.** The height cut and the absolute test sort merges well; the tree's weakness is
   the merges it never proposes (R3, R4), which TILE now handles from the other side.
 

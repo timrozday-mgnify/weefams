@@ -12,7 +12,8 @@ the method. Validated in explore/fixedlen.py, explore/shortfams.py, explore/weec
 - e_cut: the cut from HMMER's calibrated tail alone, E_CUT false positives over z proteins (the same
   for any alignment length, so for any read length);
 - self-recall: held-out members found at the cut, each scored as one READ-residue fragment of its
-  span (read units); a merge whose weefam recalls < SELF_MIN falls back to its children.
+  span (read units); a merge whose weefam recalls < SELF_MIN falls back to its children, and one below
+  MERGE_CMP gives way to its accepted children if together they find more of its held-out fragments.
 Chosen by the read-level test (explore/readtest.py, docs/phase4.md "Read-level test"). balanced_cut
 (missed members + c x false positives) is the earlier cut, still used by explore/.
 
@@ -36,6 +37,7 @@ MIX = 0x9E3779B97F4A7C15
 K_MEMBERS = 600     # bottom-k proteins per window and per node (about half train, half held out)
 MIN_TRAIN = 5       # fewer training members: no weefam
 SELF_MIN = 0.5      # held-out recall a merge's weefam needs, else its children are tried
+MERGE_CMP = 0.8     # a merge passing below this is compared with its children; the better is kept (R6)
 COST_C = 10.0       # one expected false positive = COST_C missed members
 Z_CUT = 1e9         # proteins the cut is set for (the target database)
 HCUT = 0.95         # candidate weefams: maximal vertical-tree nodes below this height
