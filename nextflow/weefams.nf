@@ -7,6 +7,7 @@
 //   >= m members left, instead of --profiles; T has two columns, representative and member, a cluster's rows together
 // --exclude X: leave out the proteins set in X, the bitmap an earlier rung wrote (hpc/weefams/ladder); --prefix: names
 // outputs: weefams.hmm, weefams.tsv, weefams.chain.npz (WCOLLECT); weefams.chaintree.npz, weefams.chains.tsv (CHAIN);
+//   weefams.tiled.hmm, tile.tsv (TILE: the weefams kept after tiling);
 //   initial.hmm and pclusters.tsv (with --clusters); exclude.npz, this rung's covered proteins added (EXCLUDE)
 
 include { SPLIT_PROFILES; SEARCH } from './round.nf'
@@ -182,6 +183,45 @@ process WCOLLECT {
     "${stage(task.cpus, "wcollect --dir .")}"
 }
 
+// tiling (docs/weefams-review.md, R5): a weefam that larger weefams cover is dropped if they find nearly all of its
+// held-out read fragments; the kept ones are weefams.tiled.hmm
+process TILE_PLAN {
+    label 'process_single'
+    input:
+    path chain
+    output:
+    path "tile_plan.npz", emit: plan
+    script:
+    "${stage(task.cpus, "tile-plan --dir .")}"
+}
+
+process TILE_FRAGS {
+    tag "s${shard}"
+    label 'process_single'
+    input:
+    tuple val(shard), path(faa)
+    path proteins_json
+    path plan
+    output:
+    path "frags_${shard}.pkl", emit: frags
+    script:
+    "${stage(task.cpus, "tile-frags --shard ${shard} --dir .")}"
+}
+
+process TILE {
+    label 'process_medium'
+    input:
+    path hmm
+    path tsv
+    path plan
+    path frags
+    output:
+    path "weefams.tiled.hmm", emit: hmm
+    path "tile.tsv", emit: tsv
+    script:
+    "${stage(task.cpus, "tile --dir . --miss ${params.tile_miss} --prefix ${params.prefix}")}"
+}
+
 // post-processing: neighbouring weefams chained by co-occurrence (phase4/chaining.py)
 process CHAIN {
     label 'process_high_memory'
@@ -233,6 +273,9 @@ workflow {
     WBUILD(per_batch, VTREE.out.tree.first(), VTREE.out.nodes.first(), sample)
     WCOLLECT(WBUILD.out.hmm.collect(), WBUILD.out.tsv.collect(), WBUILD.out.chain.collect())
     CHAIN(WCOLLECT.out.chain)
+    TILE_PLAN(WCOLLECT.out.chain)
+    TILE_FRAGS(ch_shards, pj, TILE_PLAN.out.plan.first())
+    TILE(WCOLLECT.out.hmm, WCOLLECT.out.tsv, TILE_PLAN.out.plan, TILE_FRAGS.out.frags.collect())
     WCOLLECT.out.tsv.view { t -> "weefams: ${t}" }
 
     // the next rung leaves out this rung's covered proteins too

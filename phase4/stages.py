@@ -20,6 +20,9 @@ Weefams (docs/weefams.md): one search of the initial profiles (round 0), then
   stages.py wextract   --shard s --of B --dir D                    D/wmembers_{s}_{b}.pkl
   stages.py wbuild     --batch b --of B --dir D [--z Z]            D/weefams_{b}.hmm, .tsv, .chain.npz
   stages.py wcollect   --dir D                                     D/weefams.hmm, .tsv, .chain.npz
+  stages.py tile-plan  --dir D                                     D/tile_plan.npz
+  stages.py tile-frags --shard s --dir D                           D/frags_{s}.pkl
+  stages.py tile       --dir D [--miss f --prefix P]               D/weefams.tiled.hmm, D/tile.tsv
   stages.py weefams-local [--dir D]                                every stage in order, for testing
 
 Initial profiles from clusters, and the ladder (hpc/weefams/ladder): each rung builds profiles from the clusters with
@@ -39,6 +42,7 @@ and build keeps the global smallest (the coordinated sample is the same whatever
 """
 
 import argparse
+import io
 import json
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor
@@ -719,6 +723,172 @@ def wcollect(a):
           f"median cut {np.median(cut):.1f} bits" if len(acc) else f"wcollect: {len(body):,} tested, 0 weefams")
 
 
+# Tiling (docs/weefams-review.md, R5): a weefam whose training cores larger weefams cover is dropped if those find
+# nearly all of its held-out read fragments.
+TILE_COVER = 0.5   # a core is covered by a core of a larger weefam over >= this share of it; a weefam is a candidate
+                   # if >= this share of its cores are covered
+TILE_MISS = 0.1    # dropped if its kept coverers miss < this share of its held-out fragments
+TILE_COVERERS = 5  # a candidate's most frequent coverers checked
+TILE_HELD = 50     # held-out members a candidate is checked on (lowest hash)
+
+
+def cover_by(prot, lo, hi, rk):
+    """Per core (sorted by protein, lo): the smallest rank of a core on its protein covering >= TILE_COVER of it,
+    or int64 max if none. Vectorised over neighbour offsets: core i is compared with i + t while they still overlap."""
+    n = len(prot)
+    by = np.full(n, np.iinfo(np.int64).max)
+    ln = hi - lo + 1
+    act, t = np.arange(n - 1), 1
+    while len(act):
+        act = act[act + t < n]
+        j = act + t
+        ok = (prot[j] == prot[act]) & (lo[j] <= hi[act])  # sorted by lo: once i misses i + t, it misses the rest
+        act, j = act[ok], j[ok]
+        ov = np.minimum(hi[act], hi[j]) - lo[j] + 1
+        m = (rk[act] < rk[j]) & (ov >= TILE_COVER * ln[j])
+        np.minimum.at(by, j[m], rk[act][m])
+        m = (rk[j] < rk[act]) & (ov >= TILE_COVER * ln[act])
+        np.minimum.at(by, act[m], rk[j][m])
+        t += 1
+    return by
+
+
+def tile_plan(a):
+    """tile_plan.npz: the candidates for dropping (weefams with >= TILE_COVER of their training cores covered by
+    larger weefams: more training cores), their most frequent coverers, and the held-out members to check them on."""
+    d = Path(a.dir)
+    z = dict(np.load(d / "weefams.chain.npz"))  # a dict: an NpzFile reads an array again on each access
+    tr = (z["train"] == 1) & (z["core_lo"] > 0)
+    wee, prot = z["wee"][tr].astype(np.int64), z["protein"][tr]
+    lo, hi = z["core_lo"][tr].astype(np.int64), z["core_hi"][tr].astype(np.int64)
+    u, wi, nc = np.unique(wee, return_inverse=True, return_counts=True)
+    order = np.lexsort((u, -nc))  # rank 0: most cores (ties: lower node)
+    rank = np.empty(len(u), np.int64)
+    rank[order] = np.arange(len(u))
+    o = np.lexsort((lo, prot))
+    wo = wi[o]
+    by = cover_by(prot[o], lo[o], hi[o], rank[wo])
+    hit = by < len(u)
+    cov = np.bincount(wo, hit, len(u))
+    isc = cov >= TILE_COVER * nc  # candidates (by index into u)
+    # coverers: per (candidate, coverer) the cores covered; the TILE_COVERERS most
+    k = hit & isc[wo]
+    pk, pn = np.unique(wo[k] * len(u) + order[by[k]], return_counts=True)
+    pw, pc = pk // len(u), pk % len(u)
+    s = np.lexsort((-pn, pw))
+    pw, pc = pw[s], pc[s]
+    nth = np.arange(len(pw)) - np.searchsorted(pw, pw)
+    keep = nth < TILE_COVERERS
+    covers = np.full((len(u), TILE_COVERERS), -1, np.int64)
+    covers[pw[keep], nth[keep]] = u[pc[keep]]
+    # held-out members of the candidates: the TILE_HELD lowest hashes each
+    te = np.flatnonzero(z["train"] == 0)
+    te = te[isc[np.searchsorted(u, z["wee"][te])]]
+    te = te[np.lexsort((wf.h53(z["protein"][te]), z["wee"][te]))]
+    w = z["wee"][te]
+    te = te[np.arange(len(te)) - np.searchsorted(w, w) < TILE_HELD]
+    cand = np.flatnonzero(isc)
+    np.savez_compressed(d / "tile_plan.npz", cand=u[cand], rank=rank[cand], cores=nc[cand], covered=cov[cand],
+                        covers=covers[cand], held_wee=z["wee"][te], held_protein=z["protein"][te],
+                        held_lo=z["lo"][te], held_hi=z["hi"][te])
+    print(f"tile-plan: {len(u):,} weefams, {len(cand):,} candidates (>= {TILE_COVER} of cores covered), "
+          f"{len(te):,} held-out members to check")
+
+
+def tile_frags(a):
+    """This shard's held-out members of the plan as WBUILD's read fragments: frags_<shard>.pkl [(wee, fragment)]."""
+    d = Path(a.dir)
+    sh = json.load(open(d / "proteins.json"))["shards"][a.shard]
+    p = np.load(d / "tile_plan.npz")
+    i = p["held_protein"] - sh["offset"]
+    m = (i >= 0) & (i < sh["n"])
+    need = dict.fromkeys(i[m].tolist())
+    for k, ln in enumerate(open(d / sh["path"])):
+        if k % 2 and k // 2 in need:
+            need[k // 2] = ln.rstrip("\n")
+    pad = st.W // 2
+    reg = []
+    for x, lo, hi in zip(i[m].tolist(), p["held_lo"][m].tolist(), p["held_hi"][m].tolist()):
+        a0 = max(lo - pad, 1)
+        reg.append((need[x][a0 - 1:hi + pad], lo - a0 + 1, hi - a0 + 1))
+    fr = wf.read_fragments(reg)
+    pickle.dump([(w, f[0]) for w, f in zip(p["held_wee"][m].tolist(), fr)], open(d / f"frags_{a.shard}.pkl", "wb"))
+    print(f"tile-frags s{a.shard}: {len(fr):,} fragments")
+
+
+T_G = {}  # shared with forked tile workers
+
+
+def hmm_offsets(path):
+    """name -> (start, end) bytes of each model in a text HMM file, in file order."""
+    starts, names, pos = [], [], 0
+    with open(path, "rb") as f:
+        for ln in f:
+            if ln.startswith(b"HMMER3"):
+                starts.append(pos)
+            elif ln.startswith(b"NAME"):
+                names.append(ln.split()[1].decode())
+            pos += len(ln)
+    return dict(zip(names, zip(starts, starts[1:] + [pos])))
+
+
+def _tile_check(job):
+    """Hits (at each model's cut) of a candidate's fragments: row 0 by the candidate, then by each coverer."""
+    x, covers, frs = job
+    G = T_G
+    reg = [(s, 1, len(s)) for s in frs]
+    out = []
+    with open(G["hmm"], "rb") as f:
+        for w in [x] + covers:
+            b0, b1 = G["off"][f"{G['prefix']}{w}"]
+            f.seek(b0)
+            with pyhmmer.plan7.HMMFile(io.BytesIO(f.read(b1 - b0))) as hf:
+                out.append(wf.region_scores(hf.read(), reg) >= G["cut"][w])
+    return x, np.array(out)
+
+
+def tile(a):
+    """Check each candidate: its held-out fragments scored by itself and its coverers, each at its own cut. In rank
+    order (larger first, so a coverer's fate is known), a candidate is dropped if its kept coverers miss < a.miss of
+    its fragments (found by it and by none of them). Writes weefams.tiled.hmm (the kept weefams) and tile.tsv (every
+    candidate)."""
+    d = Path(a.dir)
+    p = dict(np.load(d / "tile_plan.npz"))
+    frs = defaultdict(list)
+    for f in sorted(d.glob("frags_*.pkl")):
+        for w, s in pickle.load(open(f, "rb")):
+            frs[w].append(s)
+    cut = {int(r["node"]): float(r["cut"]) for r in csv_rows(d / "weefams.tsv") if r["accepted"] == "True"}
+    T_G.update(off=hmm_offsets(d / "weefams.hmm"), hmm=str(d / "weefams.hmm"), prefix=a.prefix, cut=cut)
+    covers = {int(x): [int(c) for c in cs if c >= 0] for x, cs in zip(p["cand"], p["covers"])}
+    jobs = [(x, covers[x], frs[x]) for x in covers if frs[x] and covers[x]]
+    with ProcessPoolExecutor(PROCS, mp_context=mp.get_context("fork")) as pool:
+        hits = dict(pool.map(_tile_check, jobs, chunksize=8))
+    dropped, rows = set(), []
+    for x in p["cand"][np.argsort(p["rank"])].tolist():
+        if x not in hits:  # no held-out fragments: kept
+            rows.append((x, 0, 0, "", "", "", False))
+            continue
+        h = hits[x]
+        kept = [i + 1 for i, c in enumerate(covers[x]) if c not in dropped]
+        anyc = h[kept].any(0) if kept else np.zeros(h.shape[1], bool)
+        miss = float((h[0] & ~anyc).mean())
+        if miss < a.miss:
+            dropped.add(x)
+        rows.append((x, h.shape[1], len(kept), f"{h[0].mean():.3f}", f"{anyc.mean():.3f}", f"{miss:.3f}", x in dropped))
+    with open(d / "tile.tsv", "w") as g:
+        g.write("node\theld\tcoverers_kept\town\tcoverers\tmissed\tdropped\n")
+        g.writelines("\t".join(map(str, r)) + "\n" for r in rows)
+    off = T_G["off"]
+    with open(d / "weefams.hmm", "rb") as f, open(d / "weefams.tiled.hmm", "wb") as g:
+        for name, (b0, b1) in off.items():
+            if int(name[len(a.prefix):]) not in dropped:
+                f.seek(b0)
+                g.write(f.read(b1 - b0))
+    print(f"tile: {len(off):,} weefams, {len(p['cand']):,} candidates, {len(jobs):,} checked, {len(dropped):,} "
+          f"dropped, {len(off) - len(dropped):,} kept")
+
+
 def weefams_local(a):
     """The weefam workflow (nextflow/weefams.nf) sequentially, for testing."""
     d = Path(a.dir)
@@ -740,6 +910,10 @@ def weefams_local(a):
     for b in range(a.batches):
         run("wbuild", "--batch", b, "--of", a.batches, "--dir", d)
     run("wcollect", "--dir", d)
+    run("tile-plan", "--dir", d)
+    for s in range(a.shards):
+        run("tile-frags", "--shard", s, "--dir", d)
+    run("tile", "--dir", d)
 
 
 def local(a):
@@ -1053,6 +1227,15 @@ def main():
     p.add_argument("--prefix", default="wee", help="a weefam is named this and its node: one per rung of a ladder")
     p = sub.add_parser("wcollect")
     p.add_argument("--dir", required=True)
+    p = sub.add_parser("tile-plan")
+    p.add_argument("--dir", required=True)
+    p = sub.add_parser("tile-frags")
+    p.add_argument("--shard", type=int, required=True)
+    p.add_argument("--dir", required=True)
+    p = sub.add_parser("tile")
+    p.add_argument("--dir", required=True)
+    p.add_argument("--miss", type=float, default=TILE_MISS, help="drop a candidate if its coverers miss < this share")
+    p.add_argument("--prefix", default="wee", help="the weefams' name prefix (wbuild --prefix)")
     p = sub.add_parser("weefams-local")
     p.add_argument("--dir", default=str(ROOT / "data" / "weefams"))
     p.add_argument("--frac", type=float, default=1.0, help="SEG_FRAC: protein sample of the vertical tree")
@@ -1065,6 +1248,7 @@ def main():
     p.add_argument("--batches", type=int, default=2)
     a = ap.parse_args()
     {"vtree": vtree, "wextract": wextract, "wbuild": wbuild, "wcollect": wcollect, "weefams-local": weefams_local,
+     "tile-plan": tile_plan, "tile-frags": tile_frags, "tile": tile,
      "shard-proteins": shard_proteins, "shard-index": shard_index, "split-profiles": split_profiles, "prep-chunk": prep_chunk, "search": search,
      "reconcile": reconcile, "extract": extract, "build": build, "local": local,
      "profile-clusters": profile_clusters, "profile-extract": profile_extract, "profile-build": profile_build,

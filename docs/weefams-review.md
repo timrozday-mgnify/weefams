@@ -223,6 +223,18 @@ Worth doing, but only for the class that can improve, and only with a recruiting
     0.7%. The coverers were capped at 5, so these losses are upper bounds.
   - The check costs one search of each covered weefam's held-out fragments (≤ 50) by ≤ 5 HMMs, the size of
     WBUILD's self-recall test.
+- **TILE, the stage** (`weefams.nf` after WCOLLECT: TILE_PLAN, TILE_FRAGS per shard, TILE; `--tile_miss` 0.1):
+  - Candidates are weefams with ≥ half their training cores covered (a core of a weefam with more cores over ≥ half
+    of it), checked on ≤ 50 held-out members (lowest hash) against their ≤ 5 most frequent coverers.
+  - Decided largest first, so a candidate counts only coverers that are kept. Outputs `weefams.tiled.hmm` and
+    `tile.tsv` (every candidate: held-out members, kept coverers, its recall, theirs, the share only it finds).
+  - On pfam m25 (run locally, 2026-12-04):
+    - 82,793 of 99,650 weefams were candidates, all checked; 44,047 (44%) dropped, 55,603 kept.
+    - The dropped weefams' held-out fragments: they found 0.720, their kept coverers 0.743, and only they 0.032.
+    - Redundancy (training-core residues over covered residues) fell from 5.84 to 3.15.
+    - Time: 4 minutes in all (TILE_PLAN 78 s at 2.9 GB, TILE_FRAGS 30 s, TILE 2.4 min on 10 cores).
+    - Training cores of the kept weefams cover 11% fewer residues. Training cores are a sample (≤ 600 members a
+      weefam), so that isn't lost recall; the held-out check is the measure.
 - **Cost:** CHAIN in parts (≤ 10 GB) is ready for the next image.
 - **Across rungs,** chains can't link (later rungs exclude the proteins); that waits for B3, as planned.
 
@@ -259,5 +271,5 @@ reaches.
 
 ## Results needed
 
-R1–R5 and the m3 trial are done (above). Next: the tiling check as a stage after WCOLLECT, and B1 (reads) on
-the kept weefams.
+R1–R5, TILE and the m3 trial are done (above). Next: B1 (reads) on the kept weefams. TILE runs on a finished rung by
+resuming it (the stages before are cached) with the repository's `phase4/` mounted over image 0.13's, until 0.14.
