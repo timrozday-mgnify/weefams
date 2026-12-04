@@ -313,21 +313,17 @@ reaches.
 
 ## The method proposed for full scale
 
-1. **Profiles:** 30% clusters in a ladder by size, from ≥ 1,000 down to ≥ 3, each rung sized
-   by its search cost; Pfam windows (C1) as rung 0 once tiling is in place.
-2. **Mask** compositionally biased regions before the search.
-3. **Exclusion:** proteins half covered by accepted weefams' occurrences only.
-4. **Search:** unchanged (kfpfam r999, the Viterbi call, HMMER).
-5. **Tree:** bottom-k at k 1,000, vertical overlap `vov` 0.75 (unchanged; R4).
-6. **Build:** single windows of fewer than about 20 members tested by leave-one-out (at most 5 builds), larger ones by
-   the held-out half; a merge passing under 0.8 compared with its children, the better kept (R6); near-misses with few members kept provisionally if a recruiting search
-   is added.
-7. **Tile:** across all accepted weefams, drop one whose cores larger weefams cover only if those miss < 10% of its
-   held-out fragments (R5: about half the weefams go, 1.8% of their recall); chains of the kept weefams are the
-   counting unit.
-8. **Stop:** a rung, or a Part C level, when newly matched proteins per CPU-h fall below a set rate.
+Now its own document, [weefams-fullscale.md](weefams-fullscale.md). In short:
+- **A, the ladder** generates weefams, as now plus TILE and `MERGE_CMP`. Exclusion counts accepted weefams only,
+  and near-misses and untestable small candidates are kept as provisional weefams.
+- **B, one recruit round** is the same pipeline on A's weefams and provisional ones, one window each: members are
+  recruited, homologous weefams merge across clusters and rungs, and provisional ones are tested.
+- **C, selection** post-processes B's recorded evidence (recall, tiling, chains) into the release set.
+
+Leave-one-out and masking are no longer needed: B tests small candidates, and accepted-only exclusion removes the
+loss that biased windows caused. R7 runs A + B on the subsets first.
 
 ## Results needed
 
-R1–R6, TILE and the m3 trial are done (above). Next: B1 (reads) on the kept weefams. TILE runs on a finished rung by
+R1–R6, TILE and the m3 trial are done (above). Next: R7 (weefams-fullscale.md), then B1 (reads) on the kept weefams. TILE runs on a finished rung by
 resuming it (the stages before are cached) with the repository's `phase4/` mounted over image 0.13's, until 0.14.

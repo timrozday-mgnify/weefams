@@ -1,0 +1,142 @@
+# Weefams at full scale: the process
+
+The method for the full MGnify run, from the subset reviews (`docs/weefams-review.md`, R1–R6). It is built to be
+run once at full scale and examined afterwards, because the full-scale case can't be iterated on.
+
+## The principle: generate generously, record the evidence, select afterwards
+
+At full scale every run is expensive, and nobody knows its real distribution of families, sizes and biases. So the
+run itself makes as few judgements as it can and records the evidence for each one. The final set of weefams is
+chosen afterwards, from those records, by rules that can be rerun cheaply.
+
+- **In the run:** only decisions that save large costs or that later steps need. These are: which candidates are
+  built, which proteins later rungs skip, and which weefams go on to recruit.
+- **After the run:** every threshold that only filters what was built. These are: the recall needed, how much
+  overlap tiling removes, and how chains are cut.
+
+Everything is one operation, the **rung**, applied twice in different roles. A rung takes profiles, searches the
+proteins, joins windows that share proteins into candidates, builds and tests each candidate, and tiles the result.
+This is `weefams.nf` as it stands.
+
+```
+ A. Ladder          rung(clusters >= 1000) -> rung(>= 100) -> ... -> rung(>= 3)
+    (generate)        each: weefams + provisional; proteins its accepted weefams cover are skipped by the next
+                                    |
+ B. Recruit         rung(profiles = every weefam and provisional from A; all proteins, or a hash sample)
+    (one round)       weefams recruit members; homologous weefams from different clusters and rungs merge
+                                    |
+ C. Select          local, from B's tables: recall threshold, tiling, chains -> the release set and its report
+```
+
+## A. The ladder (generate)
+
+Each rung runs on the 30% clusters with at least m members not yet covered. The rungs go from m ≥ 1,000 down to
+m ≥ 3, and each is sized by its search cost.
+
+- **As now:**
+  - search: kfpfam r99, the Viterbi call, then HMMER;
+  - windows of 50 columns, step 25;
+  - the vertical tree: k 1,000, `vov` 0.75, cut 0.95;
+  - WBUILD's self-recall test at the 10⁹ cut, with weak merges compared with their children (`MERGE_CMP` 0.8);
+  - TILE.
+- **Exclusion counts accepted weefams only.**
+  - COVERED takes only the occurrences of windows inside accepted weefams, so it no longer drops proteins that no
+    weefam matches. Before, that lost 9% of dark's proteins by m3.
+  - Provisional weefams never count, so a weak model can't remove proteins.
+- **Provisional weefams are written, not discarded:** `weefams.provisional.hmm` and their rows in `weefams.tsv`.
+  - Near-misses: built and rejected, with recall 0.2–0.5.
+  - Candidates with too few members to test: fewer than 5 training members, or no held-out ones. They are built on
+    all their members. These are finding 1's small clusters, the bulk of m5's and m3's gain.
+  - Neither kind is kept if most of its member regions are compositionally biased (entropy < 3.3 bits).
+    Finding 2 showed those never improve.
+- **Stop the ladder** when a rung's newly matched proteins per CPU-hour fall below a set rate. Record that rate for
+  every rung either way.
+
+This replaces two earlier proposals, which Stage B makes unnecessary:
+- **Leave-one-out for small candidates:** instead, they are built untested and tested in B on their recruited
+  members.
+- **Masking biased regions before the search:** that loss came through COVERED, which now counts accepted weefams
+  only; and a biased candidate never becomes provisional.
+
+## B. Recruit (one round)
+
+One more rung, run on everything Stage A produced, with nothing excluded.
+
+- **Profiles:** every rung's tiled weefams plus its provisional ones.
+- **One window per profile.** Weefams are 40–100 columns, so `SEG_W` 100 makes each a single window and it isn't
+  cut up again.
+- **What it does, all with the existing stages:**
+  - **Recruits members.** Each weefam's members become its own hits, instead of its cluster's members. Provisional
+    ones are now tested on their held-out recruits, like any candidate.
+  - **Merges what the ladder couldn't.** In A, homologous windows of different clusters stayed apart because their
+    member sets differed (R3, R4). In B, two homologous weefams hit the same proteins, so the tree joins them. The
+    merge test (and `MERGE_CMP`) decides whether the joint model is better.
+  - **Works across rungs.** Weefams from different rungs meet in one tree, chain together (B3) and are tiled
+    together.
+- **The test stays honest.** A weefam is tested on the held-out half of its recruits: 50-aa fragments, at a cut
+  calibrated for 10⁹ proteins. The question is the same as in A: do reads of the proteins this family's search finds
+  score above the cut?
+  - False positives are held by the E-value cut, not by how members were chosen. That is why a provisional weefam
+    from 3 proteins can't pass on junk recruits.
+- **One round, not a loop.** On the subsets, measure what a second round would change (R7). Only if it changes much
+  is B repeated at full scale; the measure is the share of weefams whose member set or model changed.
+
+### Its cost, and how to bound it
+
+- **B's search costs about as much as a rung over all proteins.** It has fewer, shorter models than the clusters,
+  but the cost follows hits: pfam's m25 search took 281 CPU-h against dark's 0.6, on subsets of similar size.
+- **The bound is one knob: search a hash sample of the proteins** (`--sample` f, which already exists).
+  - WBUILD uses at most 600 members a node, and the tree only a protein sample, so a large family loses nothing by
+    sampling.
+  - A small family recruits f of its members, so f is set from R7: the smallest sample at which provisional weefams
+    still recruit enough to be tested.
+- **No new code paths.** B is `weefams.nf --profiles <A's weefams and provisional> --sample f`, with `SEG_W` 100
+  and no `--exclude`.
+
+## C. Select (post-process)
+
+Local, cheap, and rerunnable on Stage B's outputs. Each threshold is read from a recorded table, not re-derived.
+
+| choice | default | recorded in | rerun cost |
+| --- | --- | --- | --- |
+| self-recall needed | 0.5 | `weefams.tsv` (`recall`), `weefams.chain.npz` (each held-out member's score) | none: a filter |
+| tiling: share of a candidate's fragments its coverers may miss | 0.1 | `tile_plan.npz`, the fragments | TILE only (minutes on pfam) |
+| chain cut | 0.9 | `weefams.chaintree.npz` | CHAIN's cut only |
+| low-complexity weefams | drop | entropy of their member regions | none |
+
+The release set is the weefams passing these rules, and the counting unit is their chains. Each release weefam is
+traceable back through its B node's windows, then the A weefams they came from, then those weefams' initial
+clusters (`pclusters.tsv`), and finally the Pfam domains its members carry. The report states, for the full
+release:
+
+- proteins and residues matched;
+- the shares of residues a release weefam matches, a dropped weefam matches, and no weefam matches;
+- weefams and chains;
+- Pfam purity, and the share of weefams across two domains;
+- redundancy;
+- the cost of each stage.
+
+## Code changes needed
+
+All are small, and none adds a stage:
+1. **COVERED from accepted weefams:** it reads WCOLLECT's window list and keeps only those windows' occurrences
+   (it then runs after WCOLLECT).
+2. **WBUILD writes provisional weefams:** near-misses and untestable small candidates, with the entropy check.
+3. **`SEG_W` passed to the stages** (`params.seg_w`, default 50), for B's one window per profile.
+4. **TILE keeps its hit matrix,** so C can re-decide tiling without searching again.
+5. **Image 0.14** with TILE, `MERGE_CMP` and the above; the `phase4/` bind mount goes.
+
+## Before full scale: R7, the whole process on the subsets
+
+Run A then B on the dark and pfam subsets: each is a few CPU-hours, except pfam's search. Then read:
+
+- **Cost:** B's search against the ladder's, at `--sample` 1, 0.2 and 0.05.
+- **Recruitment:** provisional weefams that pass in B, by kind (near-miss, untestable small), and the proteins they
+  add.
+- **Merging:** A weefams joined in B, and their Pfam purity. Joined weefams must stay within one family.
+- **Redundancy, chains across rungs, and matched proteins:** A alone against A + B.
+- **A second round of B:** the share of weefams that change. This decides whether full scale needs one round
+  or two.
+
+R7 settles the two settings full scale needs: B's sample fraction and the number of B rounds. Everything else is
+already measured or post-processed.
