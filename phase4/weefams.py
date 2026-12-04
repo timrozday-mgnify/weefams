@@ -38,6 +38,10 @@ K_MEMBERS = 600     # bottom-k proteins per window and per node (about half trai
 MIN_TRAIN = 5       # fewer training members: no weefam
 SELF_MIN = 0.5      # held-out recall a merge's weefam needs, else its children are tried
 MERGE_CMP = 0.8     # a merge passing below this is compared with its children; the better is kept (R6)
+PROV_MIN = 0.2      # a rejected single window recalling >= this is kept as a provisional weefam (recruited later)
+PROV_MEMBERS = 3    # a single window too small to test, with >= this many members, is built untested, provisional
+LOWC_BITS = 3.3     # a member region of lower residue entropy is compositionally biased; no provisional weefam if
+                    # half its members' are
 COST_C = 10.0       # one expected false positive = COST_C missed members
 Z_CUT = 1e9         # proteins the cut is set for (the target database)
 HCUT = 0.95         # candidate weefams: maximal vertical-tree nodes below this height
@@ -138,6 +142,13 @@ def balanced_cut(train_best, n_members, lam, tau, dec_scores=None, n_dec=0, c=CO
         p = np.maximum(p, (np.asarray(dec_scores)[:, None] >= t).sum(0) / n_dec)
     k = int(np.argmin(missed + c * z * p))
     return float(t[k]), float(z * p[k])
+
+
+def entropy(s):
+    """Shannon entropy (bits) of a sequence's amino-acid composition."""
+    c = np.bincount(np.frombuffer(s.encode(), np.uint8), minlength=128)[np.frombuffer(AA.encode(), np.uint8)]
+    p = c[c > 0] / max(c.sum(), 1)
+    return float(-(p * np.log2(p)).sum())
 
 
 def e_cut(lam, tau, z=Z_CUT, e=E_CUT):

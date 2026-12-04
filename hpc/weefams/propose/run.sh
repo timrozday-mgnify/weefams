@@ -28,15 +28,13 @@ source ../common.sh
 : "${MASK:?set MASK to the directory of the masking run (results/search/, results/wcollect/)}"
 : "${PROTEINS:?set PROTEINS to the FASTA the masking run searched}"
 : "${CLUSTERS:?set CLUSTERS to the 30% cluster table (representative, member)}"
-here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.13.sif
+here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.14.sif
 [[ -f $sif ]] || { echo "no $sif: run 00-container first" >&2; exit 1; }
 bin=$(command -v apptainer || command -v singularity)
 py() {  # the container sees only $HOME, $PWD and /tmp unless bound: bind the file systems the inputs live on
     local b=() p
     for p in "$mask" "$proteins" "$clusters" "$here" "$(realpath "$MASK")" "$(realpath "$PROTEINS")" \
              "$(realpath "$CLUSTERS")"; do t=/$(cut -d/ -f2 <<< "$p"); [[ " ${b[*]-} " == *" $t "* ]] || b+=(-B "$t"); done
-    # ponytail: the repository's report scripts over 0.13's (occurrences read file by file); drop at the next image
-    for p in masked.py propose_global.py propose_lite.py rung_cover.py ladder_cover.py; do b+=(-B "$repo/explore/$p:/opt/mgx/explore/$p"); done
     "$bin" exec "${b[@]}" "$sif" python "$@"
 }
 mask=$(realpath -s "$MASK") proteins=$(realpath -s "$PROTEINS") clusters=$(realpath -s "$CLUSTERS")

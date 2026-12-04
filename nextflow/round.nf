@@ -3,7 +3,11 @@
 // Every process calls phase4/stages.py; file names carry the round, chunk and shard, so a task's
 // staged inputs are exactly what the stage reads (--dir .).
 
-def stage(cpus, String args) { "STAGE_CPUS=${cpus} SEG_FRAC=${params.frac} ${params.python} ${params.stages} ${args}" }
+// SEG_W only when not the default, so the tasks of runs before it keep their cache
+def stage(cpus, String args) {
+    def w = params.seg_w == 50 ? '' : "SEG_W=${params.seg_w} "
+    "STAGE_CPUS=${cpus} SEG_FRAC=${params.frac} ${w}${params.python} ${params.stages} ${args}"
+}
 
 process SHARD_PROTEINS {
     label 'process_single'

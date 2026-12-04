@@ -18,11 +18,11 @@ segpipe.py's; global ids make the outputs independent of how the work is split:
 Weefams (docs/weefams.md): one search of the initial profiles (round 0), then
   stages.py vtree      --dir D [--hcut H]                          D/vtree.pkl, D/wnodes.npy, D/wsample.npz
   stages.py wextract   --shard s --of B --dir D                    D/wmembers_{s}_{b}.pkl
-  stages.py wbuild     --batch b --of B --dir D [--z Z]            D/weefams_{b}.hmm, .tsv, .chain.npz
-  stages.py wcollect   --dir D                                     D/weefams.hmm, .tsv, .chain.npz
+  stages.py wbuild     --batch b --of B --dir D [--z Z]            D/weefams_{b}.hmm, .provisional.hmm, .tsv, .chain.npz
+  stages.py wcollect   --dir D                                     D/weefams.hmm, .provisional.hmm, .tsv, .chain.npz
   stages.py tile-plan  --dir D                                     D/tile_plan.npz
   stages.py tile-frags --shard s --dir D                           D/frags_{s}.pkl
-  stages.py tile       --dir D [--miss f --prefix P]               D/weefams.tiled.hmm, D/tile.tsv
+  stages.py tile       --dir D [--miss f --prefix P]               D/weefams.tiled.hmm, D/tile.tsv, D/tile_hits.npz
   stages.py weefams-local [--dir D]                                every stage in order, for testing
 
 Initial profiles from clusters, and the ladder (hpc/weefams/ladder): each rung builds profiles from the clusters with
@@ -30,7 +30,7 @@ Initial profiles from clusters, and the ladder (hpc/weefams/ladder): each rung b
   stages.py profile-clusters --clusters T --min-members m [--sample f] [--exclude X] --out D   D/pclusters.tsv, D/pmembers.npy
   stages.py profile-extract  --shard s --of B --dir D                       D/pmem_{s}_{b}.pkl
   stages.py profile-build    --batch b --min-members m [--prefix P] --dir D D/profiles_b{b}.hmm
-  stages.py covered          --shard s --cover f --dir D                    D/covered_{s}.npy
+  stages.py covered          --shard s --cover f [--windows C] --dir D      D/covered_{s}.npy
   stages.py exclude          --covered D/covered_*.npy [--prev X] --out D   D/exclude.npz
 
 occ_*: every hit window occurrence (window, protein, first residue, last residue); occs_*: the occurrences of the
@@ -625,7 +625,10 @@ def _weefam(x):
     wins, tr, te = r["wins"], r["tr"], r["te"]
     info = {"node": int(x), "windows": len(wins), "profiles": len({int(G["seg_prof"][w]) for w in wins}),
             "members_est": round(r["est"]), "train": len(tr), "test": len(te),
-            "M": 0, "cut": float("nan"), "fp_expected": float("nan"), "recall": float("nan"), "accepted": False}
+            "M": 0, "cut": float("nan"), "fp_expected": float("nan"), "recall": float("nan"), "accepted": False,
+            "provisional": False,
+            "lowc": round(float(np.mean([wf.entropy(_region(m, 0)[0]) < wf.LOWC_BITS for m in tr + te])), 3)
+            if tr or te else float("nan")}
     out = chain = None
     if r["hmm"] is not None:
         hmm, cut, rec = r["hmm"], r["cut"], r["recall"]
@@ -648,6 +651,17 @@ def _weefam(x):
                  "windows": [(x, w) for w in wins]}
     if not info["accepted"] and x >= n:  # merge rejected: its children are tried instead (wbuild queues them)
         return None, (int(ann["left"][x - n]), int(ann["right"][x - n]))
+    if not info["accepted"] and info["lowc"] < 0.5:  # a single window: provisional, for the recruit round
+        if out is not None and info["recall"] >= wf.PROV_MIN:  # a near-miss
+            info["provisional"] = True
+        elif out is None and len(tr) + len(te) >= wf.PROV_MEMBERS:  # too small to test: built on every member
+            out = wf.build_trim([_region(m, wf.CONTEXT)[0] for m in tr + te], by="re", width=wf.WIDTH, ere=wf.ERE)
+            e = out.evalue_parameters
+            cut = wf.e_cut(e.f_lambda, e.f_tau, z=G["z"])
+            out.name = f"{W_G.get('prefix', 'wee')}{x}"
+            out.description = f"provisional weefam node {x}: {len(tr) + len(te)} members, untested, cut {cut:.2f}"
+            out.cutoffs.gathering = (cut, cut)
+            info.update(M=out.M, cut=cut, fp_expected=wf.E_CUT, provisional=True)
     return (info, out, chain), None
 
 
@@ -722,26 +736,32 @@ def wbuild(a):
             else:
                 stack += kids[::-1]
     cols = list(res[0][0]) if res else []
-    with open(d / f"weefams_{a.batch}.hmm", "wb") as f, open(d / f"weefams_{a.batch}.tsv", "w") as g:
+    with open(d / f"weefams_{a.batch}.hmm", "wb") as f, open(d / f"weefams_{a.batch}.tsv", "w") as g, \
+            open(d / f"weefams_{a.batch}.provisional.hmm", "wb") as pf:
         g.write("\t".join(cols) + "\n")
         for info, hmm, _ in res:
             g.write("\t".join(str(info[k]) for k in cols) + "\n")
             if hmm is not None and info["accepted"]:
                 hmm.write(f)
+            elif hmm is not None and info["provisional"]:
+                hmm.write(pf)
     write_chain(d / f"weefams_{a.batch}.chain.npz", [r for r in res if r[0]["accepted"]], t.get("win_cols"),
                 t["seg_prof"])
     acc = sum(r[0]["accepted"] for r in res)
+    prov = sum(r[0]["provisional"] for r in res)
     gave_way = sum(r is not None and kids is not None for r, kids in done.values())
-    print(f"wbuild b{a.batch}: {len(nodes):,} candidates -> {len(res):,} tested, {acc:,} weefams accepted; "
-          f"{gave_way:,} merges gave way to their children")
+    print(f"wbuild b{a.batch}: {len(nodes):,} candidates -> {len(res):,} tested, {acc:,} weefams accepted, "
+          f"{prov:,} provisional; {gave_way:,} merges gave way to their children")
 
 
 def wcollect(a):
     d = Path(a.dir)
     tsv = sorted(d.glob("weefams_*.tsv"), key=lambda f: int(f.stem.split("_")[1]))
-    with open(d / "weefams.hmm", "wb") as f:
+    with open(d / "weefams.hmm", "wb") as f, open(d / "weefams.provisional.hmm", "wb") as g:
         for t in tsv:
             f.write((d / f"{t.stem}.hmm").read_bytes())
+            if (d / f"{t.stem}.provisional.hmm").exists():
+                g.write((d / f"{t.stem}.provisional.hmm").read_bytes())
     lines = [ln for i, t in enumerate(tsv) for j, ln in enumerate(open(t)) if i == 0 or j > 0]
     parts = [np.load(d / f"{t.stem}.chain.npz") for t in tsv if (d / f"{t.stem}.chain.npz").exists()]
     if parts:
@@ -883,8 +903,8 @@ def _tile_check(job):
 def tile(a):
     """Check each candidate: its held-out fragments scored by itself and its coverers, each at its own cut. In rank
     order (larger first, so a coverer's fate is known), a candidate is dropped if its kept coverers miss < a.miss of
-    its fragments (found by it and by none of them). Writes weefams.tiled.hmm (the kept weefams) and tile.tsv (every
-    candidate)."""
+    its fragments (found by it and by none of them). Writes weefams.tiled.hmm (the kept weefams), tile.tsv (every
+    candidate) and tile_hits.npz (the hits); given tile_hits.npz it only decides again, e.g. at another --miss."""
     d = Path(a.dir)
     p = dict(np.load(d / "tile_plan.npz"))
     frs = defaultdict(list)
@@ -895,8 +915,19 @@ def tile(a):
     T_G.update(off=hmm_offsets(d / "weefams.hmm"), hmm=str(d / "weefams.hmm"), prefix=a.prefix, cut=cut)
     covers = {int(x): [int(c) for c in cs if c >= 0] for x, cs in zip(p["cand"], p["covers"])}
     jobs = [(x, covers[x], frs[x]) for x in covers if frs[x] and covers[x]]
-    with ProcessPoolExecutor(PROCS, mp_context=mp.get_context("fork")) as pool:
-        hits = dict(pool.map(_tile_check, jobs, chunksize=8))
+    hp = d / "tile_hits.npz"
+    if hp.exists():  # rows: the candidate, then its coverers; columns: its held-out fragments
+        z = np.load(hp)
+        cuts = np.cumsum(z["rows"] * z["cols"])[:-1]
+        hits = {int(x): b.reshape(r, c)
+                for x, r, c, b in zip(z["cand"], z["rows"], z["cols"], np.split(z["bits"], cuts))}
+    else:
+        with ProcessPoolExecutor(PROCS, mp_context=mp.get_context("fork")) as pool:
+            hits = dict(pool.map(_tile_check, jobs, chunksize=8))
+        hv = list(hits.values())
+        np.savez_compressed(hp, cand=np.array(list(hits), np.int64), rows=np.array([h.shape[0] for h in hv], np.int64),
+                            cols=np.array([h.shape[1] for h in hv], np.int64),
+                            bits=np.concatenate([h.ravel() for h in hv]) if hv else np.zeros(0, bool))
     dropped, rows = set(), []
     for x in p["cand"][np.argsort(p["rank"])].tolist():
         if x not in hits:  # no held-out fragments: kept
@@ -1129,6 +1160,7 @@ def merge_intervals(s, e):
 
 def covered(a):
     """This shard's proteins whose residues this round's occurrences cover by >= a.cover: the next rung leaves them out.
+    With a.windows (WCOLLECT's weefams.chain.npz), only the occurrences of windows inside accepted weefams count.
     One occurrence file at a time, merged to disjoint intervals over the shard's concatenated residues, so memory is
     about 50 bytes per occurrence of one file plus the shard's merged intervals."""
     d = Path(a.dir)
@@ -1138,9 +1170,13 @@ def covered(a):
         names.append(name[1:].split(None, 1)[0])
         lens.append(len(seq))
     base = np.r_[0, np.cumsum(lens, dtype=np.int64)]
+    acc = np.unique(np.load(a.windows)["window"]) if a.windows else None
     ss, es = [np.zeros(0, np.int64)], [np.zeros(0, np.int64)]
     for f in sorted(d.glob(f"occ_*_{a.shard}.npz")):
-        z = np.load(f)
+        z = dict(np.load(f))
+        if acc is not None:
+            k = np.isin(z["window"], acc)
+            z = {c: v[k] for c, v in z.items()}
         b = base[z["protein"] - sh["offset"]]
         s, e = merge_intervals(b + z["lo"] - 1, b + z["hi"])  # residues lo..hi, 1-based
         ss.append(s), es.append(e)
@@ -1206,6 +1242,7 @@ def main():
     p.add_argument("--shard", type=int, required=True)
     p.add_argument("--cover", type=float, required=True, help="share of a protein's residues under occurrences")
     p.add_argument("--dir", required=True)
+    p.add_argument("--windows", help="weefams.chain.npz: count only the windows of its (accepted) weefams")
     p = sub.add_parser("exclude")
     p.add_argument("--covered", nargs="*", default=[])
     p.add_argument("--prev")

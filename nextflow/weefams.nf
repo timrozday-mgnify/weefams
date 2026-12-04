@@ -60,7 +60,11 @@ process SHARD_INDEX {
     "${params.python} ${params.stages} shard-index --parts ${parts} ${sample} --out ."
 }
 
-def stage(cpus, String args) { "STAGE_CPUS=${cpus} SEG_FRAC=${params.frac} ${params.python} ${params.stages} ${args}" }
+// SEG_W only when not the default, so the tasks of runs before it keep their cache
+def stage(cpus, String args) {
+    def w = params.seg_w == 50 ? '' : "SEG_W=${params.seg_w} "
+    "STAGE_CPUS=${cpus} SEG_FRAC=${params.frac} ${w}${params.python} ${params.stages} ${args}"
+}
 
 process PCLUSTERS {
     label 'process_long'
@@ -107,10 +111,11 @@ process COVERED {
     input:
     tuple val(shard), path(faa), path(occ)
     path proteins_json
+    path chain  // WCOLLECT's: only the windows of accepted weefams count
     output:
     path "covered_${shard}.npy", emit: ids
     script:
-    "${stage(task.cpus, "covered --shard ${shard} --cover ${params.cover} --dir .")}"
+    "${stage(task.cpus, "covered --shard ${shard} --cover ${params.cover} --windows ${chain} --dir .")}"
 }
 
 process EXCLUDE {
@@ -163,6 +168,7 @@ process WBUILD {
     path sample
     output:
     path "weefams_${batch}.hmm", emit: hmm
+    path "weefams_${batch}.provisional.hmm", emit: prov
     path "weefams_${batch}.tsv", emit: tsv
     path "weefams_${batch}.chain.npz", emit: chain
     script:
@@ -173,10 +179,12 @@ process WCOLLECT {
     label 'process_single'
     input:
     path hmm
+    path prov
     path tsv
     path chain
     output:
     path "weefams.hmm", emit: hmm
+    path "weefams.provisional.hmm", emit: prov  // near-misses and untestable small windows, for the recruit round
     path "weefams.tsv", emit: tsv
     path "weefams.chain.npz", emit: chain  // members, core coordinates and windows, for chaining
     script:
@@ -218,6 +226,7 @@ process TILE {
     output:
     path "weefams.tiled.hmm", emit: hmm
     path "tile.tsv", emit: tsv
+    path "tile_hits.npz", emit: hits  // with tile_plan.npz: tiling decided again locally (stages.py tile --miss)
     script:
     "${stage(task.cpus, "tile --dir . --miss ${params.tile_miss} --prefix ${params.prefix}")}"
 }
@@ -271,7 +280,7 @@ workflow {
         .map { f -> [ (f.name =~ /wmembers_\d+_(\d+)\.pkl/)[0][1] as int, f ] }
         .groupTuple()  // waits for every WEXTRACT
     WBUILD(per_batch, VTREE.out.tree.first(), VTREE.out.nodes.first(), sample)
-    WCOLLECT(WBUILD.out.hmm.collect(), WBUILD.out.tsv.collect(), WBUILD.out.chain.collect())
+    WCOLLECT(WBUILD.out.hmm.collect(), WBUILD.out.prov.collect(), WBUILD.out.tsv.collect(), WBUILD.out.chain.collect())
     CHAIN(WCOLLECT.out.chain)
     TILE_PLAN(WCOLLECT.out.chain)
     TILE_FRAGS(ch_shards, pj, TILE_PLAN.out.plan.first())
@@ -279,6 +288,6 @@ workflow {
     WCOLLECT.out.tsv.view { t -> "weefams: ${t}" }
 
     // the next rung leaves out this rung's covered proteins too
-    COVERED(ch_shards.join(SEARCH.out.occ.groupTuple()), pj)
+    COVERED(ch_shards.join(SEARCH.out.occ.groupTuple()), pj, WCOLLECT.out.chain.first())
     EXCLUDE(COVERED.out.ids.collect(), exclude)
 }

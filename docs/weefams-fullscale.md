@@ -116,15 +116,28 @@ release:
 - redundancy;
 - the cost of each stage.
 
-## Code changes needed
+## Code changes (done, image 0.14)
 
-All are small, and none adds a stage:
-1. **COVERED from accepted weefams:** it reads WCOLLECT's window list and keeps only those windows' occurrences
-   (it then runs after WCOLLECT).
-2. **WBUILD writes provisional weefams:** near-misses and untestable small candidates, with the entropy check.
-3. **`SEG_W` passed to the stages** (`params.seg_w`, default 50), for B's one window per profile.
-4. **TILE keeps its hit matrix,** so C can re-decide tiling without searching again.
-5. **Image 0.14** with TILE, `MERGE_CMP` and the above; the `phase4/` bind mount goes.
+1. **COVERED from accepted weefams:** `covered --windows weefams.chain.npz` counts only the occurrences of windows
+   inside accepted weefams. COVERED now waits for WCOLLECT.
+2. **WBUILD writes provisional weefams** to `weefams.provisional.hmm`, flagged `provisional` in `weefams.tsv`.
+   - Kinds: rejected single windows with recall ≥ `PROV_MIN` 0.2, and single windows too small to test (≥
+     `PROV_MEMBERS` 3 members, built on all of them, untested).
+   - Not if half their member regions are below `LOWC_BITS` 3.3 bits.
+   - Every row records `lowc`, the share of its member regions below that, for C.
+   - Dark m25 build batches 0–3: 867 weefams and 324 provisional (248 untested, 76 near-misses). Accepted weefams
+     are unchanged.
+3. **`--seg_w`** (default 50) sets `SEG_W` for every stage, and is left out of the command when it is 50, so earlier
+   runs keep their cache. At 100, a profile of ≤ 100 columns is one window.
+4. **TILE keeps `tile_hits.npz`.** In a directory holding it (with `tile_plan.npz`, `weefams.hmm` and
+   `weefams.tsv`), `stages.py tile --miss f` decides again without searching. On pfam m25 that took 16 s against
+   2.4 min, and at `--miss` 0.05 it kept 64,770 against 55,603.
+5. **Image 0.14** carries all of this, with TILE and `MERGE_CMP`; `propose/run.sh` no longer binds the repository's
+   report scripts. `vov/run.sh` stays on 0.13, the image its rungs ran on.
+
+Stage B is then:
+`weefams.nf --profiles '<rung dirs>/results/{tile/weefams.tiled,wcollect/weefams.provisional}.hmm' --seg_w 100
+--sample f --prefix wee_b_` (with `--proteins` as the ladder's first rung, and no `--clusters` or `--exclude`).
 
 ## Before full scale: R7, the whole process on the subsets
 
