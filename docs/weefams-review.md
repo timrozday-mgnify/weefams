@@ -203,7 +203,26 @@ Worth doing, but only for the class that can improve, and only with a recruiting
     with more cores covers at least half of it.
   - Only 15.7% of cores survive (the inverse of redundancy 5.9). Of the weefams seen, 18% keep at least half their
     sampled cores and 65% keep none.
-  - So tiling would drop roughly four fifths of pfam's weefams. Whether that loses read recall is R5.
+  - So tiling would drop roughly four fifths of pfam's weefams. R5 measured what that costs.
+- **R5: tiling by cover alone loses recall; tiling with a check doesn't** (pfam m25, `explore/tile_review.py`).
+  - Of 53,364 weefams seen on ≥ 3 sampled cores, 46,721 (88%) are dropped by the cover rule.
+  - For 300 of those, 50 held-out members each were cut to WBUILD's 50-aa fragments and scored, at each weefam's
+    own cut, by the weefam and by its 5 most frequent coverers:
+
+    | held-out fragments found by | share (by member) |
+    | --- | ---: |
+    | the dropped weefam | 0.670 |
+    | its coverers | 0.624 |
+    | either | 0.728 |
+    | only the dropped weefam | 0.105 |
+
+  - Dropping all of them would lose about a seventh of what they find (0.105 of 0.728). The loss is concentrated:
+    a fifth find nothing their coverers miss, and 17% have ≥ 0.2 only they find.
+  - **Rule: drop a covered weefam only if its coverers miss < 10% of its held-out fragments.** That drops 59% of
+    the covered weefams (about half of all weefams) and loses 1.8% of their held-out members; at < 5%, 44% and
+    0.7%. The coverers were capped at 5, so these losses are upper bounds.
+  - The check costs one search of each covered weefam's held-out fragments (≤ 50) by ≤ 5 HMMs, the size of
+    WBUILD's self-recall test.
 - **Cost:** CHAIN in parts (≤ 10 GB) is ready for the next image.
 - **Across rungs,** chains can't link (later rungs exclude the proteins); that waits for B3, as planned.
 
@@ -233,16 +252,12 @@ reaches.
 6. **Build:** single windows of fewer than about 20 members tested by leave-one-out (at most 5 builds), larger ones by
    the held-out half; merges as now; near-misses with few members kept provisionally if a recruiting search
    is added.
-7. **Tile:** across all accepted weefams, drop those whose cores larger weefams cover (if R5 shows no read-recall
-   loss); chains of the kept weefams are the counting unit.
+7. **Tile:** across all accepted weefams, drop one whose cores larger weefams cover only if those miss < 10% of its
+   held-out fragments (R5: about half the weefams go, 1.8% of their recall); chains of the kept weefams are the
+   counting unit.
 8. **Stop:** a rung, or a Part C level, when newly matched proteins per CPU-h fall below a set rate.
 
 ## Results needed
 
-R1–R4 and the m3 trial are done (above). Next:
-
-**R5. Does tiling lose recall?** On pfam m25 (`vov` 0.75 or 0.5), for each weefam tiling would drop, score its
-held-out members' fragments with the weefams that cover its cores, at their own cuts.
-- Local, from `weefams.chain.npz` and the HMMs (WBUILD's outputs for the accepted weefams, not yet downloaded).
-- The share of held-out members only the dropped weefam finds is the recall tiling costs. If it is small, tile; if
-  not, raise the overlap needed to drop one, or keep the dropped weefams for search but not for counting.
+R1–R5 and the m3 trial are done (above). Next: the tiling check as a stage after WCOLLECT, and B1 (reads) on
+the kept weefams.
