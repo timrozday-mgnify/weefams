@@ -21,11 +21,15 @@ rung=$(realpath "$RUNG") repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/${SIF:-we
 [[ -f $sif ]] || { echo "no $sif" >&2; exit 1; }
 m=$(basename "$rung"); m=${m#rung_m}
 proteins=$(realpath "$(dirname "$PROTEINS")")/$(basename "$PROTEINS")  # as the ladder passed it
+clusters=$(realpath "$CLUSTERS")  # before the cd below: relative paths are this directory's
 dir=$PWD/vov$VOV
 mkdir -p "$dir"
-[[ -d $dir/.nextflow ]] || cp -r "$rung/.nextflow" "$dir/"  # the rung's run history: -resume finds its tasks
+[[ -d $dir/.nextflow ]] || cp -r "$rung/.nextflow" "$dir/"  # the rung's run history and cache
+# its last successful session, by id: a bare -resume takes the last session here, which may be a failed attempt
+sid=$(awk -F'\t' '$4 == "OK" { s = $6 } END { print s }' "$rung/.nextflow/history")
+[[ -n $sid ]] || { echo "no successful run in $rung/.nextflow/history" >&2; exit 1; }
 echo "singularity.runOptions = '-B $repo/phase4:/opt/mgx/phase4'" > "$dir/bind.config"
 cd "$dir" && nextflow run "$repo/nextflow/weefams.nf" -c "$PWD/../../site.config" -c bind.config -w "$rung/work" \
-    --outdir results -resume --container "$sif" --proteins "$proteins" --clusters "$(realpath "$CLUSTERS")" \
+    --outdir results -resume "$sid" --container "$sif" --proteins "$proteins" --clusters "$clusters" \
     --min_members "$m" --prefix "wee_m${m}_" --cover "${COVER:-0.5}" --per "${PER:-5000000}" --chunks "${CHUNKS:-10}" \
     --batches "${BATCHES:-200}" --frac "${FRAC:-0.002}" --vov "$VOV"
