@@ -183,6 +183,44 @@ Worth doing, but only for the class that can improve, and only with a recruiting
 - **Cheap to try:** the near-misses are short models, kfpfam's best case, and about 12,500 on dark against 41,023
   accepted.
 
+### Merging (the vertical tree's candidates and the merge test)
+
+How it works: candidates are the maximal tree nodes below height 0.95, plus windows under none. A candidate that
+spans more than one window is a merge. It is built and accepted if it recalls ≥ 0.5 of its held-out fragments; if
+not, its two children are tried in its place, and so on down. An accepted merge's children are never built.
+
+| | dark m25 | pfam m25 |
+| --- | ---: | ---: |
+| candidates that are merges | 5.9% (3,907) | 19.5% (33,420) |
+| candidate merges accepted directly | 40% | 52% |
+| accepted merges: windows p50 / p90 | 2 / 4 | 3 / 13 |
+| accepted merges: recall p50, share at 0.5–0.7 | 0.79, 35% | 0.67, 55% |
+| accepted single windows: recall p50, share at 0.5–0.7 | 0.99, 12% | 0.82, 36% |
+
+Test (`explore/merge_review.py`, dark m25, 2026-12-04): 300 accepted and 292 failed candidate merges, each rebuilt
+with its two children as WBUILD would (merge recall reproduced exactly). On the merge's held-out fragments:
+
+| | accepted merges | failed merges |
+| --- | ---: | ---: |
+| the merge's recall (by member) | 0.788 | 0.117 |
+| its accepted children's together | 0.818 | 0.074 |
+| children better by ≥ 0.1 / merge better by ≥ 0.1 | 11% / 7% | 9% / 27% |
+| children accepted: none / one / both | 1% / 20% / 79% | 67% / 30% / 3% |
+
+- **Failing a merge is right.** Failed merges recall a median 0.11 (90th percentile 0.41), and two thirds have no
+  passing child either: the same signal-less or biased windows as finding 2. The descent rescues the one child in
+  a third.
+- **Accepting a merge costs little on dark.** Its children would find 0.03 more of its held-out fragments (best of
+  the two per merge: 0.833 against 0.788). The loss sits in the weak merges: of those under 0.7 recall (30%), the
+  children do ≥ 0.1 better in 24%; above 0.7, in 6%.
+- **Pfam's merges are larger and weaker** (55% under 0.7), so the loss there is likely larger; R6 measures it.
+- **Proposed if R6 shows a loss:** when a merge passes with recall < 0.7, build its children too and keep
+  whichever (the merge, or its accepted children) finds more of the merge's held-out fragments. That costs two
+  builds for each weak merge (on pfam about 18,600, against 178,000 builds now). TILE then removes whatever
+  overlap the kept children add.
+- **Otherwise fit for purpose.** The height cut and the absolute test sort merges well; the tree's weakness is
+  the merges it never proposes (R3, R4), which TILE now handles from the other side.
+
 ### Trimming and extending (40–100 columns, 25 residues of context)
 
 - **Acceptance rises with length:** at m25, 47% for models at the 40-column floor and 96% at the 100-column cap; at
@@ -271,5 +309,11 @@ reaches.
 
 ## Results needed
 
-R1–R5, TILE and the m3 trial are done (above). Next: B1 (reads) on the kept weefams. TILE runs on a finished rung by
+R1–R5, TILE and the m3 trial are done (above). Next:
+
+**R6. Merges against their children on pfam m25.** `explore/merge_review.py` on pfam's tree (already here:
+`vtree-pfam/`) and the members of a few build batches (WEXTRACT's `wmembers_<shard>_<b>.pkl`, b 0–9). Read: the share
+of accepted merges whose children do ≥ 0.1 better, by merge recall band.
+
+Then B1 (reads) on the kept weefams. TILE runs on a finished rung by
 resuming it (the stages before are cached) with the repository's `phase4/` mounted over image 0.13's, until 0.14.
