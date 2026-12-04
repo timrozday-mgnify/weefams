@@ -206,6 +206,8 @@ def split_profiles(a):
     out.mkdir(parents=True, exist_ok=True)
     hmms = []
     for f in sorted(a.hmms, key=lambda x: Path(x).name):  # name order, not arrival order: ids reproducible
+        if Path(f).stat().st_size == 0:  # e.g. a rung with no provisional weefams
+            continue
         with pyhmmer.plan7.HMMFile(f) as hf:
             hmms += list(hf)
     prev = json.load(open(a.prev)) if a.prev else {"profile_end": 0, "window_end": 0}
