@@ -417,6 +417,10 @@ cover 20.79 M (5.03%), in about 1.5 CPU-h used (4.0 allocated; WBUILD 0.6, SEARC
 - **Not in `summary.txt`:** the k-mer filters' lines and pairs aligned are empty (`propose.py` fills `pairs` and
   `edges` only with `--features`), and the cluster block prints once per cluster set. The global runs' costs aren't
   measured here.
+- **What the ladder matches** (`STEP=ladder`, `explore/ladder_cover.py`): after `rung_m25`, `rung_m10` and `rung_m5`,
+  6.8%, 12.1% and 14.3% of the 5.0 M proteins have an accepted weefam's occurrence (15.1% of residues at the end);
+  a matched protein is a median 90% covered; 10% of proteins under 100 aa are matched, 51% over 400. COVERED left out
+  0.7% more proteins than `rung_m25`'s accepted weefams match: it counts rejected weefams' occurrences too.
 
 ## Open questions
 

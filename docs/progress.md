@@ -255,3 +255,20 @@ peak at 10^5. Not in an image yet: it goes into the next one, as a new image rer
   96–97% of the coverage for at most 1 point more.
 - Most uncovered residues are in singletons and small groups (2.77 M of 3.35 M groups are singletons): no in-group
   proposal reaches them.
+
+How much of the subset the ladder's weefams match (`STEP=ladder`, `explore/ladder_cover.py`, cumulative over the
+5.0 M proteins, 460.5 M residues; matched = an accepted weefam's occurrence in the protein):
+
+| after | searched | matched | ≥ half covered | residues |
+| --- | ---: | ---: | ---: | ---: |
+| `rung_m25` | 1.000 | 0.068 (0.34 M) | 0.062 | 0.094 |
+| `rung_m10` | 0.925 | 0.121 (0.61 M) | 0.106 | 0.139 |
+| `rung_m5` | 0.858 | 0.143 (0.72 M) | 0.123 | 0.151 |
+
+- **One protein in seven** has a weefam after three rungs; each rung adds less (6.8, 5.3, 2.2 points).
+- **A match covers most of the protein:** median 0.90 of a matched protein's residues, so residues track proteins.
+- **Long proteins are matched far more often:** 0.10 under 100 aa, 0.19 at 100-200, 0.34 at 200-400, 0.51 above.
+  What stays unmatched is mostly short proteins.
+- **COVERED excludes more than accepted weefams match:** `rung_m10` left out 7.5% of the proteins but `rung_m25`'s
+  accepted weefams match 6.8%; the rest (about 35 k proteins) were excluded on rejected weefams' occurrences, and
+  no later rung searches them.
