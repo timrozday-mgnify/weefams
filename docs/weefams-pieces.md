@@ -93,3 +93,139 @@ DIAMOND's sensitive steps are `--cluster-steps faster_lin fast default sensitive
 - **The test that decides it:** a pfam-subset rung m25 from piece clusters against the current one. Compare the
   proteins and residues matched, weefams per Pfam family (R3/R4's redundancy), purity, and cost.
 - **Not tried yet:** other piece sizes. 60 every 30 is closer to the windows, and 150 every 75 to whole domains.
+
+## An identity ladder over pieces (`explore/piece_ladder.py`, 2026-12-05)
+
+Each rung clusters the previous rung's representatives at a lower identity, then a profile round goes below 30%.
+- **Rungs:** an identity, run with linclust (k-mers only) at or above `--linclust`, otherwise with `cluster`.
+- **Representatives passed on:** the cluster's representative piece, or its consensus. The consensus comes from
+  `result2profile` and `profile2consensus` over the members aligned to the representative. It has the
+  representative's length and frame, and is built from the previous rung's consensus sequences.
+- **The profile round (`p`):** each cluster's profile is searched against the representatives (E ≤ 10⁻³, the same
+  coverage), and the hits are clustered by set cover.
+
+### Coverage for pieces in fixed frames
+
+Pieces are 100 residues every 50.
+- **In theory:** for two homologous proteins, some pair of their pieces is out of phase by at most 25 residues, so
+  overlaps by at least 75%.
+- **Neighbouring pieces of one protein** overlap by exactly 50%. Coverage must stay above 0.5, or a protein's pieces
+  chain domain into domain.
+
+Measured on 5,000 proteins (all-against-all MMseqs2, no coverage filter, pairs ≥ 30% identity from different
+proteins):
+
+| phase offset | pairs | median coverage (lower of the two) | ≥ 0.6 | ≥ 0.75 |
+| --- | ---: | ---: | ---: | ---: |
+| 0–10 | 65,908 | 0.85 | 0.85 | 0.68 |
+| 10–25 | 61,316 | 0.73 | 0.75 | 0.45 |
+| 25–40 | 46,231 | 0.60 | 0.54 | 0.01 |
+| 40–60 | 54,704 | 0.46 | 0.01 | 0.00 |
+
+- **Protein pairs:** for a homologous protein pair, the best piece pair reaches 0.6 in 77% of cases, 0.75 in 53% and
+  0.8 in 43%. At 30% identity the local alignment stops short of the overlap's ends, so the theoretical 75% isn't
+  reached.
+- **So 0.6:** it keeps most in-phase pairs and rejects the half-step ones.
+- **At 0.5 it chains:** with a profile round, purity at ≥ 5 falls from 0.81 to 0.78 and clusters from 71,548 to
+  42,124. At 0.7, "together" is a little higher (0.027 against 0.025) and reach lower (0.83 against 0.86), for 16%
+  more CPU.
+
+### Results (100,000 proteins, as the single clusterings above)
+
+| run | clusters | together | reach m5 | pure m5 | CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| whole proteins (as now) | 57,136 | 0.004 | 0.50 | 0.66 | 101 |
+| pieces, DIAMOND 60% sensitive (single) | 79,696 | 0.013 | 0.83 | 0.83 | 108 |
+| 90, 70, 50, 30; representatives | 85,510 | 0.009 | 0.82 | 0.82 | 319 |
+| 90, 70, 50, 30; consensus | 84,753 | 0.014 | 0.82 | 0.82 | 399 |
+| 90, 70, 50, 30, p; representatives | 72,543 | 0.018 | 0.86 | 0.82 | 411 |
+| 90, 70, 50, 30, p; consensus | 71,548 | 0.025 | 0.86 | 0.81 | 497 |
+| 50 linclust, 30, p; consensus | 72,990 | 0.026 | 0.86 | 0.82 | 287 |
+| 50 linclust, 30, p; representatives | 73,416 | 0.020 | 0.86 | 0.82 | 257 |
+| 50 linclust, 30 at `-s 2`, p; consensus | 77,012 | 0.022 | 0.84 | 0.82 | 304 |
+| 70, 50 linclust, 30, p; consensus | 73,129 | 0.023 | 0.86 | 0.81 | 362 |
+| **50 linclust, 30, p, p; consensus** | 69,212 | **0.039** | **0.87** | 0.81 | 374 |
+| 95 (fragment rung), 50, 30, p, p; consensus | 68,663 | 0.038 | 0.87 | 0.81 | 449 |
+| 95, 50, 30, p, p; consensus | 69,497 | 0.035 | 0.87 | 0.82 | 428 |
+
+**400,000 proteins:**
+
+| run | clusters | together | reach m5 | pure m5 | CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| pieces, DIAMOND 60% sensitive (single) | 206,732 | 0.010 | 0.91 | 0.83 | 516 |
+| 50 linclust, 30, p, p; consensus | 176,606 | 0.034 | 0.93 | 0.81 | 1,331 |
+| 90, 70, 50 linclust, 30, p, p; consensus | 177,346 | 0.030 | 0.93 | 0.81 | 1,854 |
+
+**What it shows:**
+- **The profile rounds are the gain in quality.** Each costs about 1× a single clustering. Two rounds put copies
+  of a region in one cluster 3–3.5× as often as a single clustering, with more reach (0.93 against 0.91 at 400k).
+  Purity is 0.81 against 0.83.
+- **Consensus representatives help the joining.** With the profile round, they lift "together" from 0.020 to 0.026
+  for about 30 CPU-s. Built from the previous rung's consensus sequences, they cost little.
+- **Cheap high-identity rungs don't pay on these samples.** At 100k, 90% and 70% rungs cost about 115 CPU-s and only
+  take 377k pieces to 229k. MMseqs2's `cluster` already cascades internally, so external rungs repeat its work.
+  - Linclust at 50% then `cluster` at 30% is the cheapest start.
+  - Lowering the 30% rung's sensitivity costs more, because the profile round then has more clusters to search.
+  - The profile round's cost follows the number of clusters entering it: 396 CPU-s straight after linclust at 50%
+    (171k clusters), against 117 after the 30% rung (92k).
+- **The ladder closes on a single clustering as the sample grows.** At 100k it costs 3.5× DIAMOND's CPU; at 400k,
+  2.6×. Its cost grew 3.6× for 4× the input, against DIAMOND's 4.8×.
+
+**Recommended:** linclust at 50%, `cluster` at 30% (`-s 4`), two profile rounds, consensus representatives,
+coverage 0.6 of both.
+
+## Starting from MGnify90 representatives
+
+The pipeline's proteins are already MGnify90 representatives, and the current 30% clusters are clusters of them. So
+chopping representatives keeps counts as they are: `min_members` counts representatives.
+
+**How MGnify90 is made:** MMseqs2 Linclust at 90% identity and 90% coverage (the MGnify Proteins page).
+- **If coverage is of both sequences** (MMseqs2's default; MGnify's mode is not stated): a member matches its
+  representative at ≥ 90% over ≥ 90% of both. Its pieces are the representative's pieces shifted by a fixed
+  offset, with at most 10% overhang at the ends.
+- **Rebuilding members' pieces afterwards:**
+  - **Offsets:** MGnify publishes membership, not alignments. At ≥ 90% identity, a shared exact k-mer gives the
+    diagonal, or MMseqs2 `align` over the membership gives the alignment.
+  - **Cost:** the trial's alignments cost about 7 × 10⁻⁵ CPU-s per pair of 100-aa pieces, roughly 2 × 10⁻⁴ for a
+    protein. Over about 4 × 10⁹ members (5.7 × 10⁹ proteins less 1.66 × 10⁹ representatives), that is a few hundred
+    CPU-h.
+  - **The pieces:** a member's pieces are its representative's piece clusters shifted by its offset. Its overhang
+    beyond the representative (≤ 10%) is left unassigned.
+- **The same offsets transfer weefam occurrences.** A hit on a representative at [lo, hi] lands on each member,
+  shifted. Weefams can run on representatives only and still be reported per protein. Abundance weights, if wanted,
+  come from each representative's member count.
+
+**Fragments.** In the first 1 M MGnify90 representatives (`data/scale/sub1m.faa`), 785,716 (79%) are flagged as
+fragments (FL=0).
+
+| | count | median length | shorter than 100 aa |
+| --- | ---: | ---: | ---: |
+| fragments (FL=0) | 785,716 | 96 | 51% |
+| full length (FL=1) | 214,284 | 212 | 25% |
+
+- **Why it matters:** at 90% coverage of both, a fragment can't join the full-length protein it came from, so it
+  becomes a representative of its own. MGnify90 is therefore more redundant over regions than over proteins.
+- **A fragment rung (`0.95f`)** requires the member covered (75%, `--cov-mode 1`) instead of both, so a fragment folds
+  into the piece containing it. It is safe only at high identity.
+
+Linclust alone, on the 1 M sample's 2,974,306 pieces:
+
+| first rung | representatives left | collapsed | CPU s |
+| --- | ---: | ---: | ---: |
+| 95%, 0.6 of both | 2,487,858 | 16.4% | 341 |
+| 95%, fragment (0.75 of member) | 2,648,530 | 11.0% | 285 |
+| 90%, 0.6 of both | 2,459,662 | 17.3% | 403 |
+| 90%, fragment | 2,625,677 | 11.7% | 329 |
+
+- **Phase matters more than fragments here.** The fragment rung collapses less, because it rejects full pieces out
+  of phase by more than 25, which 0.6 of both accepts. That outweighs the fragments it admits.
+- **The redundancy depends on density.** A fragment's full-length relative is rarely in the same 1 M of 1.66 × 10⁹.
+  At full scale, high-identity rungs will collapse much more than 16%, and then they pay. Both conditions can be had
+  with two cheap rungs: 95% at 0.6 of both, then 95% fragment.
+
+**To check on the HPC before relying on this:**
+- MGnify's coverage mode;
+- members' lengths and offsets against their representatives;
+- the fragment share across the release;
+- how much a 95% rung collapses on a dense sample: a whole 30% group, or a chunk in which every member of each
+  representative is present.
