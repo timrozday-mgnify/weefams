@@ -90,6 +90,55 @@ Measured units (laptop, 8 workers):
 | 6. independent connected groups | in use in WBUILD (batches of candidates), H3 (groups median 3) | H7 for VTREE |
 | 7. a score without a search; select afterwards | yes: a Stage C floor on `loo_bits` (provisional weefams especially). As a pre-test triage it saves little: the search is 4–23% of WBUILD (H4) | Stage C |
 
+## Selecting from the tree after the run (2026-12-05)
+
+The tree's value is that it can be interrogated afterwards: different ways of choosing weefams, tried in minutes on
+recorded data rather than by generating new sets. That needs each node's member sequences, not its model. Models,
+cuts, self-recall and any cross-node scores can all be computed afterwards for the nodes a rule asks about.
+
+**The current run already records this.**
+- VTREE's `vtree.pkl` holds the whole average-linkage tree over the windows, every merge up to height 1. With it,
+  `wsample.npz` holds each window's sample threshold.
+- WEXTRACT's `wmembers_*_*.pkl` hold each window's sampled members and their sequence segments.
+- A node's members are its windows' members (the bottom-k of their union), exactly as WBUILD takes them. The
+  training/held-out split is a fixed hash of the protein, so the tests are reproducible.
+
+**Check (`explore/node_build.py`, dark m25):**
+- It rebuilt 294 nodes WBUILD had built (batch 0). The recall was identical in every one.
+- It built and tested 20 random nodes above the 0.95 cut, which WBUILD never builds: 3–112 windows, recall 0–0.88,
+  median 0.06 CPU-s a node.
+- Loading the members of 709 windows took 6 s.
+
+**What to keep, per rung.** Today these are symlinks into `work/`, outside the bring-back list (now added in
+`weefams-hpc-plan.md`):
+
+| file | dark m25 | pfam m25 |
+| --- | ---: | ---: |
+| `vtree.pkl` + `wsample.npz` | 4 MB | 27 MB |
+| `wmembers_*_*.pkl` (sampled members with sequence segments) | 0.78 GB | about 18 GB (0.89 GB for 10 of 200 batches) |
+
+- **Most of pfam's size is the segments:** about 58 M residues a batch, overlapping, duplicated across windows.
+- **The occurrences alone** (window, protein, first and last residue) are about 16 B each, about 3.8 GB for pfam
+  m25. Segments can be cut again from the proteins FASTA.
+- **At full scale** that is the record to keep, plus the FASTA: of the order of a terabyte if every rung looks like
+  pfam's.
+- **Change, if storage binds:** WEXTRACT writes the occurrences only, and `node_build.py` (and WBUILD) cut the
+  segments from the FASTA.
+
+**What can't be done afterwards:**
+- Members come from the initial profiles' search. A node's model can't recruit proteins that search didn't find.
+  Stage B's search does that, and its tree over the weefams is the next level, recorded the same way.
+- Selection across rungs and Stage B needs each run's record.
+
+**What a selection rule can use, per node:**
+- from the tree: height, windows, profiles, members;
+- computed on demand:
+  - the model and its cut;
+  - self-recall and `loo_bits`;
+  - scores of its model on any other node's held-out fragments, which give TILE-style cover, parents against
+    children, and so on.
+- At 0.03–0.2 CPU-s a node, a rule that examines 10⁵ nodes costs a few CPU-hours, locally.
+
 ## From the current method to the hierarchy
 
 The ladder and Stage B are already two levels of it:
