@@ -6,8 +6,8 @@ One directory per run of `nextflow/weefams.nf` (method: `docs/weefams.md`). Ever
 <base>/weefams/                               the repository (only nextflow/ is used: the code is in the image)
 <base>/weefams_runs/weefams/                  a copy of this directory
     site.config  common.sh                    shared by every run
-    weefams_0.14_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
-    weefams_0.14.sif                  built by 00-container
+    weefams_0.15_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
+    weefams_0.15.sif                  built by 00-container
     inputs/test-1m/                           sub1m.one.faa and c30_cluster.tsv (from the laptop's data/scale/cl/)
     <run>/run.sh                              results/, work/ and the head job's log land here
 ```
