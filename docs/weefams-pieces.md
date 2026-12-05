@@ -362,3 +362,92 @@ In clustering, alignment is not the main cost at 30%; finding candidates is. All
   - **Collapse fragments with the 95% rungs.** Dense data should collapse far more than the 1 M sample's 16%.
   - **Step 66 instead of 50:** 1.5× the residues instead of 2×, 25% fewer pieces. The worst phase offset becomes 33
     instead of 25, so the coverage cut has to be checked against the phase table above.
+
+## Fewer pieces (`explore/piece_reduce.py`, 2026-12-05)
+
+Three ways to start with fewer pieces. They multiply, and they help any clustering tool.
+
+### 1. Mask what's already covered
+
+The pfam subset's Pfam envelopes were masked, and only unmasked stretches were chopped (5,001,103 proteins,
+1.06 × 10⁹ residues):
+- 39% of residues are unmasked.
+- Stretches of ≥ 60 aa give 5,236,517 pieces, 0.28 of the 18,850,497 from whole proteins. At ≥ 100 aa: 4,383,308,
+  0.23.
+- The subset was chosen for its Pfam families, so this overstates the saving for MGnify as a whole. MGnifams' masking
+  left 235 M regions of ≥ 100 aa from 718 M sequences.
+- For later rungs, masking accepted weefams instead (the ladder's exclusion, per piece) does the same and stacks with
+  it.
+
+### 2. High-identity first rungs, against density
+
+Linclust on nested hash samples of the subset. The subset is whole 30% groups, so at 1 it is as dense as the full data
+for its families.
+
+| share of the subset | proteins | pieces | left after 95% | after 95% + fragment rung | after 90% + fragment rung | CPU s (95% + fragment) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1/32 | 156,416 | 589,989 | 0.762 | 0.761 | 0.733 | 135 |
+| 1/8 | 624,793 | 2,358,230 | 0.711 | 0.708 | 0.662 | 671 |
+| 1/2 | 2,500,578 | 9,427,046 | 0.633 | 0.627 | 0.560 | 3,367 |
+
+The whole subset (18.9 M pieces) filled the laptop's disk at the 90% rung.
+
+- **The collapse grows with density,** about 5–8 points per 4× more proteins. Extrapolated to the whole subset, which
+  is full density for these families: about 0.59 left after 95%, and about 0.5 after 90% + fragment rung.
+- **The fragment rung adds almost nothing** on top of a plain 95% rung (0.633 → 0.627). In these families, fragments
+  that fold into a containing piece are rare once 95% at 0.6 of both has run.
+- **Cost:** MMseqs2's Linclust at 95% costs about 360 CPU-s per 10⁶ pieces. The rest of the ladder (Linclust 50%,
+  30%, two profile rounds) costs about 900 per 10⁶ pieces (1,331 CPU-s for 1.5 M pieces at 400k).
+  - So with MMseqs2, removing 37% of pieces saves about what the rung costs.
+  - A pieces-optimised rung pays clearly: at ≥ 90% an ungapped identity on the shared k-mer's diagonal replaces the
+    alignment, about 60% of Linclust's time.
+
+### 3. A longer step
+
+DIAMOND, 60% coverage of both, the 100k sample:
+
+| step | pieces | residues chopped per residue | together | reach m5 | pure m5 | CPU s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 376,791 | 2.0 | 0.013 | 0.834 | 0.830 | 108 |
+| 66 | 321,410 (−15%) | 1.5 | 0.014 | 0.826 | 0.829 | 84 |
+| 75 | 299,385 (−21%) | 1.33 | 0.015 | 0.818 | 0.829 | 76 |
+
+MMseqs2 `-c 0.6` gives the same pattern: reach 0.819, 0.809, 0.799 at steps 50, 66, 75.
+
+- **Step 75 loses 1.6 points of reach, keeps purity and joining, and saves 30% of the CPU.** Pieces fall less than
+  residues, because the last piece of each protein and proteins under 100 aa are unchanged.
+- **The phase bound loosens:** the worst offset becomes 37.5, against 25. At 0.6 coverage of both, pairs out of
+  phase by more than 40 fail. The measured coverage table above is for step 50, and should be remeasured at 75.
+
+### Together
+
+Steps 2 and 3 alone (95% rung, step 75) leave about 0.6 × 0.79 ≈ 0.47 of the pieces. Masking covered regions takes
+that to about 0.15–0.3, depending on how much of MGnify Pfam and earlier rungs cover. At full scale that is
+6.3 × 10⁹ pieces down to roughly 1–2 × 10⁹ entering the 50% and 30% rungs.
+
+## Pieces of different lengths
+
+Pieces are cut at exactly 100, with the last piece ending at the protein's (or unmasked stretch's) end. So only
+sequences shorter than 100 give short pieces:
+- **The pfam subset's 100k sample:** 5.6% of pieces are shorter than 100, 2.3% shorter than 60, 1.0% shorter than 40.
+- **The first 1 M MGnify90 representatives:** 15.3%, 8.7% and 4.2%.
+- Masking adds some: an unmasked stretch of 60–99 aa is one piece.
+
+How the fixed-frame savings hold:
+- **Offset bound:** with coverage c of both, the aligned stretch is at least c × the longer length. The diagonal
+  window is Lq + Lt − 2c·max(Lq, Lt) wide (±40 for two 100s). It is per pair, and a pair whose length ratio is below
+  c can't pass at all, a free length filter.
+- **Banded alignment on the seed's diagonal:** holds at any length. Indels accumulate with length, so the band scales
+  with it; for pieces ≤ 100 the measured widths stand.
+- **Side-by-side SIMD over equal lengths:** needs equal lengths. With 85–95% of pieces at exactly 100, binning the
+  rest by length (as SWIPE does) keeps most of it. Free-length cuts, such as domain boundaries, would lose much of it.
+- **Seeds indexed per protein, and the phase bound:** hold for any regular grid, whatever each stretch's start.
+- **Linclust's grouping and consensus representatives:** don't depend on length. Linclust's longest-first centres
+  suit short pieces contained in long ones.
+
+**The real limit is short pieces at low identity.**
+- At 0.6 of both, a piece under 60 can't join a 100.
+- Covering only the short one would let a 100-aa centre gather members that each cover a different part of it. That is
+  the chaining the coverage rule prevents.
+- So short pieces fold in only at the high-identity fragment rung. Below that, they stay as they are, and they are
+  still found later by the weefams' own searches.
