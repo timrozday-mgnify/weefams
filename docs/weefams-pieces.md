@@ -310,3 +310,55 @@ within 12 of each other. "Ungapped" is the best ungapped BLOSUM62 run (raw score
   - kfpfam's filter (profile k-mers, diagonal bar, banded gapped) for the profile rounds, which are the costliest
     and most useful part. Those profiles are fixed 100-column models searched against 100-residue consensus
     sequences, with the same ±45 diagonal bound.
+
+### Expected speed-up of a pieces-optimised Linclust, then a pieces-optimised step to 30%
+
+The baseline is MMseqs2's per-step timings on the 100k sample (12 threads). Each step a pieces-optimised method would
+change gets the measured ratios; the rest stays as it is.
+
+**MMseqs2 today:**
+
+| stage | CPU s | time spent on |
+| --- | ---: | --- |
+| Linclust 50%, 376,791 pieces | 54 | k-mer grouping ~35%, alignment to centres ~60%, bookkeeping ~5% |
+| cluster 30%, on the 50% representatives | 98 | its own Linclust pass ~19%, three seeding passes of rising sensitivity ~55%, alignment ~18%, clustering and I/O ~8% |
+
+In clustering, alignment is not the main cost at 30%; finding candidates is. All against all, alignment was 86%.
+
+**Gains by step:**
+- **Linclust's alignment to centres.** The shared k-mer fixes the diagonal.
+  - At ≥ 90% identity, an ungapped identity along it replaces the DP.
+  - At 50–90%, a banded global alignment of half-width 8 is about 6× fewer cells than a local alignment of two 100-aa
+    pieces, and about 2× more from aligning equal-length pairs side by side in SIMD lanes.
+  - Pairs off ±45 diagonals (17% of candidates) are dropped.
+  - About 8–12× on this step.
+- **Linclust's k-mer grouping.** Hashing per protein instead of per piece halves the k-mers hashed. The sort of
+  (k-mer, piece) entries is unchanged, so about 1.3–2× on this step.
+- **Seeding to 30%.**
+  - Diagonals ≤ 45 only: random seed hits spread over 199 diagonals, so about half are dropped before any diagonal
+    scoring.
+  - kfpfam-style spaced seeds on a reduced alphabet, two hits and an ungapped bar (93% of MMseqs2's pairs kept),
+    instead of MMseqs2's neighbourhood k-mers.
+  - About 2–3× on this step. This is the least certain estimate: it depends on how fast the filter's SIMD join is.
+- **Alignment at 30%.** Banded, half-width 12, about 4× fewer cells, and about 2× from SIMD lanes: about 8×.
+  - Not available at stage 2: the per-protein index. After the first rung the sequences are consensus sequences,
+    not pieces of proteins.
+
+**Totals (Amdahl, unchanged steps kept):**
+
+| stage | share of MMseqs2's time left | speed-up |
+| --- | ---: | ---: |
+| Linclust 50% | 0.35/1.3–2 + 0.60/8–12 + 0.05 ≈ 0.28–0.38 | 2.6–3.6× |
+| cluster 30% | 0.55/2–3 + 0.18/8 + 0.19/2.6–3.6 + 0.08 ≈ 0.34–0.45 | 2.2–2.9× |
+| both sequence stages (54 + 98 CPU-s) | | about 2.3–3.2× |
+
+- **Against DIAMOND** (108 CPU-s for one 30% clustering here, about MMseqs2's cost): about the same factor.
+- **The profile rounds** (about 100 CPU-s each at 100k) aren't in this. With kfpfam's filter in place of MMseqs2's
+  profile search, they get their own gain, still unmeasured. Until then, the whole ladder (two sequence stages plus two
+  profile rounds) gains about 1.5–2×.
+- **Bigger factors come from fewer pieces, and apply to any tool:**
+  - **Mask what's already covered.** Pfam, or accepted weefams for later rungs. MGnifams' masking left 235 M regions
+    of ≥ 100 aa from 718 M sequences.
+  - **Collapse fragments with the 95% rungs.** Dense data should collapse far more than the 1 M sample's 16%.
+  - **Step 66 instead of 50:** 1.5× the residues instead of 2×, 25% fewer pieces. The worst phase offset becomes 33
+    instead of 25, so the coverage cut has to be checked against the phase table above.
