@@ -196,10 +196,36 @@ process WCOLLECT {
 
 // tiling (docs/weefams-review.md, R5): a weefam that larger weefams cover is dropped if they find nearly all of its
 // held-out read fragments; the kept ones are weefams.tiled.hmm
+// TILE_PLAN in parts (protein hash mod params.tile_parts): a core is compared only with cores on its own protein, so
+// memory per part is about 1/parts of the training cores (25 GB per 10^6 weefams in one process)
+process TILE_RANK {
+    label 'process_single'
+    input:
+    path chain  // WBUILD's per-batch chain files, read one at a time
+    output:
+    path "tile_rank.npz", emit: rank
+    script:
+    "${stage(task.cpus, "tile-rank --dir .")}"
+}
+
+process TILE_COVER {
+    tag "p${part}"
+    label 'process_single'
+    input:
+    each part
+    path chain
+    path rank
+    output:
+    path "tile_cover_${part}.npz", emit: cover
+    script:
+    "${stage(task.cpus, "tile-cover --part ${part} --of ${params.tile_parts} --dir .")}"
+}
+
 process TILE_PLAN {
     label 'process_single'
     input:
-    path chain
+    path rank
+    path cover
     output:
     path "tile_plan.npz", emit: plan
     script:
@@ -287,7 +313,9 @@ workflow {
     WCOLLECT(WBUILD.out.hmm.collect(), WBUILD.out.prov.collect(), WBUILD.out.tsv.collect(), WBUILD.out.chain.collect(),
              WBUILD.out.merges.collect())
     CHAIN(WCOLLECT.out.chain)
-    TILE_PLAN(WCOLLECT.out.chain)
+    TILE_RANK(WBUILD.out.chain.collect())
+    TILE_COVER((0..<params.tile_parts).toList(), WBUILD.out.chain.collect(), TILE_RANK.out.rank)
+    TILE_PLAN(TILE_RANK.out.rank, TILE_COVER.out.cover.collect())
     TILE_FRAGS(ch_shards, pj, TILE_PLAN.out.plan.first())
     TILE(WCOLLECT.out.hmm, WCOLLECT.out.tsv, TILE_PLAN.out.plan, TILE_FRAGS.out.frags.collect())
     WCOLLECT.out.tsv.view { t -> "weefams: ${t}" }

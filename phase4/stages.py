@@ -20,7 +20,9 @@ Weefams (docs/weefams.md): one search of the initial profiles (round 0), then
   stages.py wextract   --shard s --of B --dir D                    D/wmembers_{s}_{b}.pkl
   stages.py wbuild     --batch b --of B --dir D [--z Z]            D/weefams_{b}.hmm, .provisional.hmm, .tsv, .chain.npz
   stages.py wcollect   --dir D                                     D/weefams.hmm, .provisional.hmm, .tsv, .chain.npz, .merges.tsv
-  stages.py tile-plan  --dir D                                     D/tile_plan.npz
+  stages.py tile-rank  --dir D                                     D/tile_rank.npz (from the chain files)
+  stages.py tile-cover --part i --of P --dir D                     D/tile_cover_{i}.npz (protein hash mod P = i)
+  stages.py tile-plan  --dir D                                     D/tile_plan.npz (from the parts; else one part)
   stages.py tile-frags --shard s --dir D                           D/frags_{s}.pkl
   stages.py tile       --dir D [--miss f --prefix P]               D/weefams.tiled.hmm, D/tile.tsv, D/tile_hits.npz
   stages.py weefams-local [--dir D]                                every stage in order, for testing
@@ -843,28 +845,94 @@ def cover_by(prot, lo, hi, rk):
     return by
 
 
-def tile_plan(a):
-    """tile_plan.npz: the candidates for dropping (weefams with >= TILE_COVER of their training cores covered by
-    larger weefams: more training cores), their most frequent coverers, and the held-out members to check them on."""
+def _chain_files(d):
+    """WBUILD's per-batch chain files if present (the HPC's inputs to TILE), else WCOLLECT's joined one."""
+    fs = sorted(d.glob("weefams_*.chain.npz"), key=lambda f: int(f.name.split("_")[1].split(".")[0]))
+    return fs or [d / "weefams.chain.npz"]
+
+
+def tile_rank(a):
+    """tile_rank.npz: every weefam with training cores (u) and how many (nc), read file by file."""
     d = Path(a.dir)
-    z = dict(np.load(d / "weefams.chain.npz"))  # a dict: an NpzFile reads an array again on each access
-    tr = (z["train"] == 1) & (z["core_lo"] > 0)
-    wee, prot = z["wee"][tr].astype(np.int64), z["protein"][tr]
-    lo, hi = z["core_lo"][tr].astype(np.int64), z["core_hi"][tr].astype(np.int64)
-    u, wi, nc = np.unique(wee, return_inverse=True, return_counts=True)
+    keys, cnts = [], []
+    for f in _chain_files(d):
+        z = np.load(f)
+        k, c = np.unique(z["wee"][(z["train"] == 1) & (z["core_lo"] > 0)].astype(np.int64), return_counts=True)
+        keys.append(k)
+        cnts.append(c)
+    u, inv = np.unique(np.concatenate(keys), return_inverse=True)
+    nc = np.bincount(inv, np.concatenate(cnts), len(u)).astype(np.int64)
+    np.savez(d / "tile_rank.npz", u=u, nc=nc)
+    print(f"tile-rank: {len(u):,} weefams, {nc.sum():,} training cores")
+
+
+def _rank(d):
+    r = np.load(d / "tile_rank.npz")
+    u, nc = r["u"], r["nc"]
     order = np.lexsort((u, -nc))  # rank 0: most cores (ties: lower node)
     rank = np.empty(len(u), np.int64)
     rank[order] = np.arange(len(u))
+    return u, nc, order, rank
+
+
+def tile_cover(a):
+    """tile_cover_<part>.npz: part `part` of `of` by protein hash modulo (a core is compared only with cores on its own
+    protein, so parts are independent). Per weefam, its training cores in the part covered by a core of a larger
+    weefam (cov); per (weefam, coverer) the cores covered (key weefam index * U + coverer index, count); and each
+    weefam's TILE_HELD lowest-hash held-out members in the part. Memory: the part's rows, plus one file's columns."""
+    d = Path(a.dir)
+    u, nc, order, rank = _rank(d)
+    tr = {k: [] for k in ("wee", "protein", "core_lo", "core_hi")}
+    te = {k: [] for k in ("wee", "protein", "lo", "hi", "h")}
+    for f in _chain_files(d):
+        z = np.load(f)
+        h = wf.h53(z["protein"])
+        inp = h % np.uint64(a.of) == a.part  # not hash ranges: members are bottom-k by this hash, so skewed low
+        m = inp & (z["train"] == 1) & (z["core_lo"] > 0)
+        for k in tr:
+            tr[k].append(z[k][m])
+        m = inp & (z["train"] == 0)
+        for k in te:
+            te[k].append(h[m] if k == "h" else z[k][m])
+        del h, inp, m
+    tr = {k: np.concatenate(v) for k, v in tr.items()}
+    te = {k: np.concatenate(v) for k, v in te.items()}
+    wi = np.searchsorted(u, tr["wee"].astype(np.int64))
+    prot, lo, hi = tr["protein"], tr["core_lo"].astype(np.int64), tr["core_hi"].astype(np.int64)
     o = np.lexsort((lo, prot))
     wo = wi[o]
     by = cover_by(prot[o], lo[o], hi[o], rank[wo])
     hit = by < len(u)
-    cov = np.bincount(wo, hit, len(u))
+    cov = np.bincount(wo, hit, len(u)).astype(np.int64)
+    pk, pn = np.unique(wo[hit] * len(u) + order[by[hit]], return_counts=True)
+    s = np.lexsort((te["h"], te["wee"]))
+    w = te["wee"][s]
+    s = s[np.arange(len(s)) - np.searchsorted(w, w) < TILE_HELD]
+    np.savez(d / f"tile_cover_{a.part}.npz", cov=cov, pk=pk, pn=pn, **{f"held_{k}": v[s] for k, v in te.items()})
+    print(f"tile-cover {a.part}/{a.of}: {len(prot):,} training cores, {hit.sum():,} covered; {len(s):,} held-out "
+          f"members kept")
+
+
+def tile_plan(a):
+    """tile_plan.npz: the candidates for dropping (weefams with >= TILE_COVER of their training cores covered by
+    larger weefams: more training cores), their most frequent coverers, and the held-out members to check them on.
+    From tile_rank.npz and the parts tile_cover_*.npz; with neither, computes them first (one part)."""
+    d = Path(a.dir)
+    parts = sorted(d.glob("tile_cover_*.npz"), key=lambda f: int(f.stem.split("_")[2]))
+    if not parts:
+        tile_rank(a)
+        tile_cover(argparse.Namespace(dir=a.dir, part=0, of=1))
+        parts = [d / "tile_cover_0.npz"]
+    u, nc, order, rank = _rank(d)
+    zs = [np.load(f) for f in parts]
+    cov = sum(z["cov"] for z in zs)
     isc = cov >= TILE_COVER * nc  # candidates (by index into u)
-    # coverers: per (candidate, coverer) the cores covered; the TILE_COVERERS most
-    k = hit & isc[wo]
-    pk, pn = np.unique(wo[k] * len(u) + order[by[k]], return_counts=True)
+    # coverers: per (candidate, coverer) the cores covered, summed over parts; the TILE_COVERERS most
+    pk, inv = np.unique(np.concatenate([z["pk"] for z in zs]), return_inverse=True)
+    pn = np.bincount(inv, np.concatenate([z["pn"] for z in zs])).astype(np.int64)
     pw, pc = pk // len(u), pk % len(u)
+    k = isc[pw]
+    pw, pc, pn = pw[k], pc[k], pn[k]
     s = np.lexsort((-pn, pw))
     pw, pc = pw[s], pc[s]
     nth = np.arange(len(pw)) - np.searchsorted(pw, pw)
@@ -872,20 +940,26 @@ def tile_plan(a):
     covers = np.full((len(u), TILE_COVERERS), -1, np.int64)
     covers[pw[keep], nth[keep]] = u[pc[keep]]
     # held-out members of the candidates and their coverers (scored by the candidates: tile_rev.npz), the TILE_HELD
-    # lowest hashes each
+    # lowest hashes each, over the parts (each kept its own TILE_HELD lowest)
     held = isc.copy()
     held[np.searchsorted(u, covers[isc][covers[isc] >= 0])] = True
-    te = np.flatnonzero(z["train"] == 0)
-    te = te[held[np.searchsorted(u, z["wee"][te])]]
-    te = te[np.lexsort((wf.h53(z["protein"][te]), z["wee"][te]))]
-    w = z["wee"][te]
-    te = te[np.arange(len(te)) - np.searchsorted(w, w) < TILE_HELD]
+    te, hw = None, u[held]
+    for z in zs:  # folded part by part, keeping TILE_HELD a weefam: memory ~ TILE_HELD x weefams, not the parts
+        nx = {k: z[f"held_{k}"] for k in ("wee", "protein", "lo", "hi", "h")}
+        m = np.isin(nx["wee"], hw)
+        nx = {k: v[m] for k, v in nx.items()}
+        te = nx if te is None else {k: np.concatenate([te[k], nx[k]]) for k in te}
+        s = np.lexsort((te["h"], te["wee"]))
+        w = te["wee"][s]
+        s = s[np.arange(len(s)) - np.searchsorted(w, w) < TILE_HELD]
+        te = {k: v[s] for k, v in te.items()}
+    s = np.arange(len(te["wee"]))
     cand = np.flatnonzero(isc)
     np.savez_compressed(d / "tile_plan.npz", cand=u[cand], rank=rank[cand], cores=nc[cand], covered=cov[cand],
-                        covers=covers[cand], held_wee=z["wee"][te], held_protein=z["protein"][te],
-                        held_lo=z["lo"][te], held_hi=z["hi"][te])
+                        covers=covers[cand], held_wee=te["wee"][s], held_protein=te["protein"][s],
+                        held_lo=te["lo"][s], held_hi=te["hi"][s])
     print(f"tile-plan: {len(u):,} weefams, {len(cand):,} candidates (>= {TILE_COVER} of cores covered), "
-          f"{held.sum() - len(cand):,} more coverers, {len(te):,} held-out members to check")
+          f"{held.sum() - len(cand):,} more coverers, {len(s):,} held-out members to check ({len(parts)} parts)")
 
 
 def tile_frags(a):
@@ -1355,6 +1429,12 @@ def main():
     p.add_argument("--prefix", default="wee", help="a weefam is named this and its node: one per rung of a ladder")
     p = sub.add_parser("wcollect")
     p.add_argument("--dir", required=True)
+    p = sub.add_parser("tile-rank")
+    p.add_argument("--dir", required=True)
+    p = sub.add_parser("tile-cover")
+    p.add_argument("--part", type=int, required=True)
+    p.add_argument("--of", type=int, required=True)
+    p.add_argument("--dir", required=True)
     p = sub.add_parser("tile-plan")
     p.add_argument("--dir", required=True)
     p = sub.add_parser("tile-frags")
@@ -1376,7 +1456,7 @@ def main():
     p.add_argument("--batches", type=int, default=2)
     a = ap.parse_args()
     {"vtree": vtree, "wextract": wextract, "wbuild": wbuild, "wcollect": wcollect, "weefams-local": weefams_local,
-     "tile-plan": tile_plan, "tile-frags": tile_frags, "tile": tile,
+     "tile-rank": tile_rank, "tile-cover": tile_cover, "tile-plan": tile_plan, "tile-frags": tile_frags, "tile": tile,
      "shard-proteins": shard_proteins, "shard-index": shard_index, "split-profiles": split_profiles, "prep-chunk": prep_chunk, "search": search,
      "reconcile": reconcile, "extract": extract, "build": build, "local": local,
      "profile-clusters": profile_clusters, "profile-extract": profile_extract, "profile-build": profile_build,

@@ -154,9 +154,11 @@ Run A then B on the dark and pfam subsets: each is a few CPU-hours, except pfam'
 - **A second round of B:** the share of weefams that change. This decides whether full scale needs one round
   or two.
 
-Also before full scale: **TILE_PLAN split by protein hash.** It holds every training core in one process, about
-25 GB per 10⁶ weefams, against an estimated 10⁶–3 × 10⁷ weefams at full scale (weefams-hierarchy.md, "Scaling to
-full scale"). Every other stage measured there scales linearly and in parallel.
+**TILE_PLAN is split by protein hash (done, 2026-12-05).** It held every training core in one process, about 25 GB
+per 10⁶ weefams, against an estimated 10⁶–3 × 10⁷ weefams at full scale. Now TILE_RANK, then TILE_COVER × `--tile_parts`
+(default 8), then TILE_PLAN; each reads WBUILD's per-batch chain files one at a time. Every other stage measured in
+weefams-hierarchy.md ("Scaling to full scale") scales linearly and in parallel; WCOLLECT's joined
+`weefams.chain.npz` (for CHAIN and COVERED) is still made in one process.
 
 R7 settles the two settings full scale needs: B's sample fraction and the number of B rounds. Everything else is
 already measured or post-processed.

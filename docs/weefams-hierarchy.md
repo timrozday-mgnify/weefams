@@ -300,7 +300,7 @@ On pfam m25's TILE outputs, after H2:
 | stage | per 10⁶ weefams | memory | how it scales | at 3 × 10⁷ |
 | --- | --- | --- | --- | --- |
 | WBUILD (FAMSA, hmmbuild, test, information columns) | about 320 CPU-h (pfam; one batch extrapolated) | per batch | linear, parallel | about 10⁴ CPU-h |
-| TILE_PLAN (`cover_by` over every training core) | 0.2 CPU-h | 2.5 GB for 28.7 M member rows (about 88 B a row): **25 GB per 10⁶ weefams in one process** | linear, single process | 750 GB: needs splitting |
+| TILE_PLAN (`cover_by` over every training core) | 0.2 CPU-h | 2.5 GB for 28.7 M member rows (about 88 B a row): **25 GB per 10⁶ weefams in one process** | linear; now split by protein hash | 8 parts: 0.85–1.04 GB each on pfam m25 (3.4 GB in one) |
 | TILE_FRAGS + TILE, both directions | about 5 CPU-h | small | linear, parallel | about 150 CPU-h |
 | WMERGE, had it been adopted | about 7.5 CPU-h | small | linear: subtrees ≤ 12 weefams | about 230 CPU-h |
 | sparse linkage over the scored pairs | seconds | about 0.35 GB per 10⁶ | linear | minutes, 10 GB |
@@ -309,12 +309,21 @@ On pfam m25's TILE outputs, after H2:
 CPU-h. The search's real cost follows hits, so the ladder's exclusions and `--sample` decide it (`weefams-fullscale.md`).
 
 **Suitable for full scale:**
-- **TILE: yes, once TILE_PLAN is split.**
-  - `cover_by` compares cores on one protein, so it splits by protein hash. Each part writes its per-weefam counts:
-    cores covered, and cores per (candidate, coverer).
-  - Summing the parts gives the same plan. The rank (training cores per weefam) is computed first, from the
-    `train` column alone.
-  - Below about 5 × 10⁶ weefams (125 GB) a single high-memory node does it as it is.
+- **TILE: yes, now that TILE_PLAN is split (2026-12-05).**
+  - `cover_by` compares cores on one protein, so it splits by protein hash.
+  - Stages, all in `weefams.nf`:
+    - `tile-rank`: training cores per weefam, file by file.
+    - `tile-cover --part i --of P`: proteins with hash mod P = i. Writes the cores covered per weefam, the cores
+      per (weefam, coverer), and each weefam's 50 lowest-hash held-out members in the part.
+    - `tile-plan`: sums the parts, folding the held-out members in part by part. With no parts it runs one part
+      itself.
+  - The parts are hash modulo, not hash ranges. Members are a bottom-k sample by this same hash, so ranges put 62%
+    of the cores in the first part.
+  - **Check, pfam m25:** one part and 8 parts each give a `tile_plan.npz` identical to the unsplit code's.
+  - **Memory:** each of 8 parts takes 0.85–1.04 GB (1.8 M training cores each), and the sum 1.2 GB, against 3.4 GB
+    in one process.
+  - The parts read WBUILD's per-batch chain files one at a time. A part's floor is one file's columns plus its share
+    of the cores.
 - **The information columns and `weefams.merges.tsv`: yes.** They add 2–6% to WBUILD and one file.
 - **TILE in both directions: yes.** It adds about 40% to TILE's search, which is small. It is kept as the record of
   the pairs, since WMERGE isn't adopted.
