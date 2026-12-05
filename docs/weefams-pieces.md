@@ -451,3 +451,46 @@ How the fixed-frame savings hold:
   the chaining the coverage rule prevents.
 - So short pieces fold in only at the high-identity fragment rung. Below that, they stay as they are, and they are
   still found later by the weefams' own searches.
+
+## Piece size (`explore/piece_cluster.py --piece --step`, `explore/piece_ladder.py`, 2026-12-05)
+
+The 100k sample, with half-piece steps (60/40 is the one exception). Coverage is 0.6 of both throughout: neighbouring
+pieces still overlap by half, so chaining is still stopped, and the worst phase offset is step/2.
+
+**One clustering:** DIAMOND at 30% identity and 60% cover, with the sensitive steps.
+
+| piece / step | pieces | clusters | together | reach m5 | pure m5 | CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 / 50 | 376,791 | 79,696 | 0.013 | 0.834 | 0.830 | 108 |
+| 80 / 40 | 480,215 | 113,163 | 0.010 | 0.819 | 0.841 | 114 |
+| 60 / 40 | 526,294 | 157,782 | 0.008 | 0.756 | 0.847 | 98 |
+| 60 / 30 | 652,818 | 185,631 | 0.006 | 0.780 | 0.845 | 132 |
+
+**The best ladder:** 50% Linclust, then 30%, then two profile rounds, using consensus reps.
+
+| piece / step | clusters | together | reach m5 | pure m5 | CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 / 50 | 69,212 | 0.039 | 0.87 | 0.81 | 374 |
+| 80 / 40 | 97,564 | 0.028 | 0.86 | 0.83 | 417 |
+| 60 / 30 | 160,740 | 0.019 | 0.82 | 0.84 | 502 |
+
+**By Pfam domain length** (one DIAMOND clustering, reach m5 / pure m5):
+
+| piece / step | domains < 80 aa (20,577) | 80–150 aa (38,215) | ≥ 150 aa (44,673) |
+| --- | --- | --- | --- |
+| 100 / 50 | 0.753 / 0.884 | 0.863 / 0.870 | 0.848 / 0.813 |
+| 80 / 40 | 0.762 / 0.918 | 0.845 / 0.877 | 0.822 / 0.813 |
+| 60 / 30 | 0.751 / 0.940 | 0.794 / 0.881 | 0.781 / 0.808 |
+
+**What it shows:**
+- **Shorter pieces are worse on every measure except purity.** At 60 aa:
+  - a 30% match scores too little to be found, so homologous pieces fall into more, smaller clusters (2.3× as many);
+  - joining halves;
+  - there are 1.7× as many pieces.
+  The profile rounds don't recover this.
+- **The purity gain is in short domains.** For domains under 80 aa, purity rises from 0.88 to 0.94 with no loss of
+  reach, because a 100-aa piece over a short domain also carries its neighbour. Reach for longer domains falls by
+  7 points.
+- **So keep 100 / 50.** 80 / 40 is a reasonable middle choice if short-domain purity matters more than joining. The
+  short domains are better served later, when the weefams' own profile searches split mixed pieces, than by halving
+  every piece's signal.
