@@ -76,7 +76,44 @@ def group_members(rows):
     return out
 
 
-def build_trim(seqs, by="re", width=50, ere=None, spans=False):
+def column_stats(rows, match, side=None, prior=2.0):
+    """Information of an alignment's match columns from counts alone (no HMM). Members carry Henikoff's
+    position-based weights (mean 1); the background q is the rows' own residue composition, so compositional bias
+    carries no information. Returns (loo, js):
+    loo: the median over members of their mean bits per residue at the match columns, log2 p(x) / q(x), p from the
+    column's counts with that member left out (prior pseudocounts spread as q): a count-based self-recall proxy;
+    js: with side (per row 0 left child, 1 right, 2 both), the mean over columns of the generalised Jensen-Shannon
+    divergence of the two children's columns, weighted by their members' weights, in bits: what a merge loses."""
+    aa = np.frombuffer(AA.encode(), np.uint8)
+    arr = np.frombuffer("".join(rows).encode(), np.uint8).reshape(len(rows), -1)
+    q = (arr[..., None] == aa).sum((0, 1)) + 1.0
+    q /= q.sum()
+    one = arr[:, match][..., None] == aa  # members x columns x 20
+    cnt = one.sum(0)
+    kinds = (cnt > 0).sum(1)
+    w = (one / np.maximum(kinds[:, None] * cnt, 1)).sum((1, 2))
+    w = w * (w > 0).sum() / max(w.sum(), 1e-12)
+    c = (one * w[:, None, None]).sum(0)  # weighted counts, columns x 20
+    has = one.any(2)
+    x = one.argmax(2)
+    p = (c[np.arange(len(match)), x] - w[:, None] + prior * q[x]) / (c.sum(1) - w[:, None] + prior)
+    bits = np.where(has, np.log2(np.maximum(p, 1e-12) / q[x]), 0.0)
+    ok = has.sum(1) > 0
+    loo = float(np.median(bits[ok].sum(1) / has[ok].sum(1))) if ok.any() else float("nan")
+    if side is None:
+        return loo, float("nan")
+    side = np.asarray(side)
+    cl = (one * (w * np.isin(side, (0, 2)))[:, None, None]).sum(0)
+    cr = (one * (w * np.isin(side, (1, 2)))[:, None, None]).sum(0)
+    pl = (cl + prior * q) / (cl.sum(1, keepdims=True) + prior)
+    pr = (cr + prior * q) / (cr.sum(1, keepdims=True) + prior)
+    a = cl.sum() / max(cl.sum() + cr.sum(), 1e-12)
+    m = a * pl + (1 - a) * pr
+    js = a * (pl * np.log2(pl / m)).sum(1) + (1 - a) * (pr * np.log2(pr / m)).sum(1)
+    return loo, float(js.mean())
+
+
+def build_trim(seqs, by="re", width=50, ere=None, spans=False, aln=False):
     """FAMSA alignment of the hull regions; match columns as hmmbuild's symfrac 0.5; keep the
     contiguous run of `width` match columns with the most residues (by="occ") or the most
     information (by="re": occupancy x relative entropy to the background, in bits).
@@ -84,7 +121,8 @@ def build_trim(seqs, by="re", width=50, ere=None, spans=False):
     widened to lo or cut to hi by the same rule; width None: every match column (the hull).
     ere: hmmbuild's per-column relative entropy target (None: HMMER's default).
     spans: also return, per input sequence, the residues (1-based, inclusive) aligned between the
-    weefam's first and last column, or (0, 0) if none."""
+    weefam's first and last column, or (0, 0) if none.
+    aln: also return (aligned rows, the weefam's match columns), for column_stats."""
     msa = aligner().align([pyfamsa.Sequence(f"s{i}".encode(), s.encode()) for i, s in enumerate(seqs)])
     rows = [m.sequence.decode() for m in msa]
     occ = np.array([[ch != "-" for ch in r] for r in rows]).sum(0)
@@ -119,15 +157,24 @@ def build_trim(seqs, by="re", width=50, ere=None, spans=False):
     text.reference = "".join(rf)
     hmm, _, _ = pyhmmer.plan7.Builder(ALPH, architecture="hand", **({"ere": ere} if ere else {})).build_msa(
         text.digitize(ALPH), pyhmmer.plan7.Background(ALPH))
-    if not spans:
-        return hmm
-    res = np.frombuffer("".join(rows).encode(), np.uint8).reshape(len(rows), -1) != ord("-")
-    pos = np.cumsum(res, 1)  # residue number at each column (of the last residue up to it)
-    c0, c1 = match[0], match[-1]
-    first = pos[:, c0] - res[:, c0] + 1  # first residue at or after column c0
-    last = pos[:, c1]
-    has = last >= first
-    return hmm, [(int(a), int(b)) if h else (0, 0) for a, b, h in zip(first, last, has)]
+    out = [hmm]
+    if spans:
+        res = np.frombuffer("".join(rows).encode(), np.uint8).reshape(len(rows), -1) != ord("-")
+        pos = np.cumsum(res, 1)  # residue number at each column (of the last residue up to it)
+        c0, c1 = match[0], match[-1]
+        first = pos[:, c0] - res[:, c0] + 1  # first residue at or after column c0
+        last = pos[:, c1]
+        has = last >= first
+        out.append([(int(a), int(b)) if h else (0, 0) for a, b, h in zip(first, last, has)])
+    if aln:
+        out.append((rows, match))
+    return out[0] if len(out) == 1 else tuple(out)
+
+
+def model_stats(hmm):
+    """The built model's mean relative entropy per match column (bits) and its effective sequence count over its
+    sequences: entropy weighting only lowers the count, so a ratio below 1 means the group held more than ERE bits."""
+    return float(hmm.mean_match_relative_entropy(pyhmmer.plan7.Background(ALPH))), float(hmm.nseq_effective / hmm.nseq)
 
 
 def balanced_cut(train_best, n_members, lam, tau, dec_scores=None, n_dec=0, c=COST_C, z=Z_CUT):
@@ -240,7 +287,26 @@ def _selftest():
     h2, sp2 = build_trim(seqs[:6] + ["MKT" + base], width=40, spans=True)
     assert h2.M == 40 and all(1 <= a <= b <= len(q) for (a, b), q in zip(sp2, seqs[:6] + ["MKT" + base]))
     assert sp2[-1][0] - 3 == sp2[0][0] or sp2[-1][1] - sp2[-1][0] >= 35, sp2  # a 3-residue prefix shifts the span
-    print(f"ok: cuts {t1:.2f} / {t2:.2f}, kmv {est:,.0f} of {len(p):,}, M {hmm.M}, scores {sc.round(1)}")
+    # column_stats on given alignments: a family, shuffled columns, a biased composition, and merges
+    cols = np.arange(len(base))
+    fam, _ = column_stats(seqs, cols)
+    shuf = ["".join(rng.permutation(list(s))) for s in seqs]
+    rand, _ = column_stats(shuf, cols)
+    biased = ["".join(rng.choice(list("SGP"), 50)) for _ in range(30)]
+    bias, _ = column_stats(biased, cols)
+    assert fam > 1.5 and rand < 0 and abs(bias) < 0.3, (fam, rand, bias)  # unrelated columns score below 0
+    other = "".join(rng.choice(list(AA), 50))
+    seqs2 = ["".join(ch if rng.random() > 0.15 else rng.choice(list(AA)) for ch in other) for _ in range(30)]
+    _, same = column_stats(seqs, cols, side=[0] * 15 + [1] * 15)
+    _, diff = column_stats(seqs + seqs2, cols, side=[0] * 30 + [1] * 30)
+    assert same < 0.2 < 0.5 < diff, (same, diff)
+    re, nf = model_stats(build_trim(seqs, width=40, ere=ERE))
+    assert re > 1.0 and 0 < nf < 1, (re, nf)  # 40 columns: above ERE (hmmbuild's esigma floor on the model's total)
+    h3, _, (r3, m3) = build_trim(seqs, width=40, spans=True, aln=True)
+    assert len(m3) == h3.M == 40 and len(r3) == len(seqs)
+    print(f"ok: cuts {t1:.2f} / {t2:.2f}, kmv {est:,.0f} of {len(p):,}, M {hmm.M}, scores {sc.round(1)}; "
+          f"loo bits family {fam:.2f} shuffled {rand:.2f} biased {bias:.2f}, js {same:.2f} / {diff:.2f}, "
+          f"re {re:.2f} neff {nf:.2f}")
 
 
 if __name__ == "__main__":

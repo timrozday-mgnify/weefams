@@ -171,6 +171,7 @@ process WBUILD {
     path "weefams_${batch}.provisional.hmm", emit: prov
     path "weefams_${batch}.tsv", emit: tsv
     path "weefams_${batch}.chain.npz", emit: chain
+    path "merges_${batch}.tsv", emit: merges  // merges replaced by their children (failed, or gave way)
     script:
     "${stage(task.cpus, "wbuild --batch ${batch} --of ${params.batches} --dir . --z ${params.wee_z} --prefix ${params.prefix}")}"
 }
@@ -182,11 +183,13 @@ process WCOLLECT {
     path prov
     path tsv
     path chain
+    path merges
     output:
     path "weefams.hmm", emit: hmm
     path "weefams.provisional.hmm", emit: prov  // near-misses and untestable small windows, for the recruit round
     path "weefams.tsv", emit: tsv
     path "weefams.chain.npz", emit: chain  // members, core coordinates and windows, for chaining
+    path "weefams.merges.tsv", emit: merges  // every built merge replaced by its children: the tree's record
     script:
     "${stage(task.cpus, "wcollect --dir .")}"
 }
@@ -227,6 +230,7 @@ process TILE {
     path "weefams.tiled.hmm", emit: hmm
     path "tile.tsv", emit: tsv
     path "tile_hits.npz", emit: hits  // with tile_plan.npz: tiling decided again locally (stages.py tile --miss)
+    path "tile_rev.npz", emit: rev  // the other direction: coverers' fragments by the candidates they cover
     script:
     "${stage(task.cpus, "tile --dir . --miss ${params.tile_miss} --prefix ${params.prefix}")}"
 }
@@ -280,7 +284,8 @@ workflow {
         .map { f -> [ (f.name =~ /wmembers_\d+_(\d+)\.pkl/)[0][1] as int, f ] }
         .groupTuple()  // waits for every WEXTRACT
     WBUILD(per_batch, VTREE.out.tree.first(), VTREE.out.nodes.first(), sample)
-    WCOLLECT(WBUILD.out.hmm.collect(), WBUILD.out.prov.collect(), WBUILD.out.tsv.collect(), WBUILD.out.chain.collect())
+    WCOLLECT(WBUILD.out.hmm.collect(), WBUILD.out.prov.collect(), WBUILD.out.tsv.collect(), WBUILD.out.chain.collect(),
+             WBUILD.out.merges.collect())
     CHAIN(WCOLLECT.out.chain)
     TILE_PLAN(WCOLLECT.out.chain)
     TILE_FRAGS(ch_shards, pj, TILE_PLAN.out.plan.first())

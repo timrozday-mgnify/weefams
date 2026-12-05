@@ -311,6 +311,58 @@ Settled by C6: no C2 alongside the ladder; weefam groups only after the last run
 singletons (2.77 M of 3.35 M groups), which only recruitment by weefams built elsewhere or residue clustering (C3d)
 reaches.
 
+### Information columns (R8, 2026-12-04)
+
+The question: does a cheap measure of the information a candidate's members share predict self-recall? Self-recall
+is a held-out information test already (a 50-aa fragment must reach a ~31-bit cut, about 0.6 bits a residue), but it
+needs hmmbuild and a HMMER search. WBUILD now records four columns in `weefams.tsv`, from what it computes anyway:
+- `re_pos`: the built model's mean relative entropy per match column. hmmbuild's entropy weighting only lowers
+  the effective sequence count, so `ERE` 1.1 is a ceiling: a group holding less keeps its own lower value.
+- `neff`: that effective count over the training members. Below 1 means hmmbuild had to cut the group down, so it
+  held more than 1.1 bits a column.
+- `loo_bits`: from the FAMSA alignment's weefam columns alone, each training member's mean bits per residue against
+  the counts without it (Henikoff weights, 2 pseudocounts), with the members' own composition as background (so a
+  biased composition scores about 0); the median over members.
+- `merge_js`: for a merge, the mean over columns of the Jensen-Shannon divergence between its two children's members
+  (each member on the side its occurrences' windows are), in bits.
+
+WBUILD also writes `merges_<batch>.tsv`: every merge replaced by its children, failed or given way; WCOLLECT
+joins them into `weefams.merges.tsv` (H1, weefams-hierarchy.md).
+Run on dark m25 build batches 0–3 against the code before (`explore/info_review.py`): every earlier
+column of `weefams.tsv` and every chaining file is identical, and WBUILD's CPU rose about 2%. Pfam m25 batches 0–3
+from R6's inputs.
+
+| AUC for passing self-recall (rank correlation with recall) | dark, single windows (1,047) | dark, merges (175) | pfam, single windows (4,442) | pfam, merges (4,296) |
+| --- | ---: | ---: | ---: | ---: |
+| `loo_bits` | **.861** (+.55) | **.960** (+.81) | **.849** (+.69) | **.883** (+.71) |
+| `neff` (low predicts a pass) | .899 (+.65) | .902 (+.81) | .844 (+.68) | .835 (+.69) |
+| `re_pos` | .417 | .822 | .645 | .819 |
+| length M | .740 | .493 | .723 | .695 |
+| `merge_js` (low predicts a pass) | | .725 | | .697 |
+
+- **`loo_bits` is the best single predictor,** and a low value is close to certain failure:
+
+  | `loo_bits` < 0.5 | dark, single | dark, merges | pfam, single | pfam, merges |
+  | --- | ---: | ---: | ---: | ---: |
+  | share of built candidates | .099 | .451 | .084 | .056 |
+  | failures it catches | .45 | .71 | .29 | .18 |
+  | passes it loses | .010 | .000 | .003 | .001 |
+
+  At 1.0 it catches 56–88% of failures but loses 2.5–25% of passes, so it ranks and triages; it doesn't replace
+  the test.
+- **`neff` at 1.0 marks a diverse group, not a bad one.** On pfam, 31% of single windows have `neff` ≥ 0.9, and
+  41% of those still pass: diverse homologues whose columns hold less than 1.1 bits.
+- **`re_pos` is mostly the setting,** as expected: median 1.1 in every class.
+- **`merge_js` doesn't find the merges that give way.** Failed merges diverge most (pfam median 0.044 bits a
+  column), but merges that gave way to their children diverge *less* than kept ones (0.019 against 0.037). It
+  can't replace `MERGE_CMP`'s builds.
+- **Untested provisional weefams** (too small to test): `loo_bits` median 2.33 on dark (p10 1.10) and 1.78 on pfam
+  (p10 0.26). Most look like families on this measure; it is the only one they have until Stage B tests them.
+- **Cost, measured later (H4, weefams-hierarchy.md):** the columns take 2% of WBUILD's CPU on dark and 6% on pfam.
+  The self-recall search is only 4–23% of WBUILD (FAMSA 43–50%, hmmbuild 21–47%), so a `loo_bits` floor that
+  skips the test saves little.
+- One pfam batch failed once in a worker and ran clean three times after; the traceback was lost.
+
 ## The method proposed for full scale
 
 Now its own document, [weefams-fullscale.md](weefams-fullscale.md). In short:
@@ -325,5 +377,7 @@ loss that biased windows caused. R7 runs A + B on the subsets first.
 
 ## Results needed
 
-R1–R6, TILE and the m3 trial are done (above). Next: R7 (weefams-fullscale.md), then B1 (reads) on the kept weefams. TILE runs on a finished rung by
+R1–R6, R8 (information columns), TILE and the m3 trial are done (above). Next: R7 (weefams-fullscale.md), then B1 (reads) on the kept weefams. The longer-term target, a hierarchy with a
+model at every node, and the trials towards it (H1–H7: TILE in both directions, a bottom-up WMERGE level) are in
+weefams-hierarchy.md. TILE runs on a finished rung by
 resuming it (the stages before are cached) with the repository's `phase4/` mounted over image 0.13's, until 0.14.

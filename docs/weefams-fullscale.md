@@ -1,7 +1,9 @@
 # Weefams at full scale: the process
 
 The method for the full MGnify run, from the subset reviews (`docs/weefams-review.md`, R1–R6). It is built to be
-run once at full scale and examined afterwards, because the full-scale case can't be iterated on.
+run once at full scale and examined afterwards, because the full-scale case can't be iterated on. The ladder and
+Stage B are also the first levels of a longer-term target: a hierarchy with a model at every node
+(`docs/weefams-hierarchy.md`), which the subsets are used to trial.
 
 ## The principle: generate generously, record the evidence, select afterwards
 
@@ -103,6 +105,7 @@ Local, cheap, and rerunnable on Stage B's outputs. Each threshold is read from a
 | tiling: share of a candidate's fragments its coverers may miss | 0.1 | `tile_plan.npz`, the fragments | TILE only (minutes on pfam) |
 | chain cut | 0.9 | `weefams.chaintree.npz` | CHAIN's cut only |
 | low-complexity weefams | drop | entropy of their member regions | none |
+| information floor (provisional weefams especially) | none yet | `weefams.tsv` (`loo_bits`, `neff`; review R8) | none: a filter |
 
 The release set is the weefams passing these rules, and the counting unit is their chains. Each release weefam is
 traceable back through its B node's windows, then the A weefams they came from, then those weefams' initial

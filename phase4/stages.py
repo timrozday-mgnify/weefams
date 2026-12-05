@@ -19,7 +19,7 @@ Weefams (docs/weefams.md): one search of the initial profiles (round 0), then
   stages.py vtree      --dir D [--hcut H]                          D/vtree.pkl, D/wnodes.npy, D/wsample.npz
   stages.py wextract   --shard s --of B --dir D                    D/wmembers_{s}_{b}.pkl
   stages.py wbuild     --batch b --of B --dir D [--z Z]            D/weefams_{b}.hmm, .provisional.hmm, .tsv, .chain.npz
-  stages.py wcollect   --dir D                                     D/weefams.hmm, .provisional.hmm, .tsv, .chain.npz
+  stages.py wcollect   --dir D                                     D/weefams.hmm, .provisional.hmm, .tsv, .chain.npz, .merges.tsv
   stages.py tile-plan  --dir D                                     D/tile_plan.npz
   stages.py tile-frags --shard s --dir D                           D/frags_{s}.pkl
   stages.py tile       --dir D [--miss f --prefix P]               D/weefams.tiled.hmm, D/tile.tsv, D/tile_hits.npz
@@ -579,6 +579,29 @@ def _region(m, pad):
     return sq[a0 - s0:m[2] + pad - s0 + 1], m[1] - a0 + 1, m[2] - a0 + 1
 
 
+def _stats(x, hmm, aln, rows, mem):
+    """The information columns of a built weefam (wf.model_stats, wf.column_stats): its model's bits per column and
+    effective sequences over sequences; its members' leave-one-out bits per residue; for a merge, the bits per column
+    its two children's members' columns diverge (each member on the side its occurrences' windows are)."""
+    n, ann = W_G["n"], W_G["ann"]
+    side = None
+    if x >= n:
+        lw = np.isin(rows[:, 0], _leaves(int(ann["left"][x - n]), n, ann))
+        by = {}
+        for (p, lo, hi), left in zip(rows[:, 1:].tolist(), lw.tolist()):
+            by.setdefault(p, []).append((lo, hi, left))
+        side = []
+        for p, lo, hi in mem:
+            s = {left for a, b, left in by[p] if a >= lo and b <= hi}
+            side.append(2 if len(s) == 2 else 0 if True in s else 1)
+    re, neff = wf.model_stats(hmm)
+    loo, js = wf.column_stats(*aln, side=side)
+    return {"re_pos": round(re, 3), "neff": round(neff, 3), "loo_bits": round(loo, 3), "merge_js": round(js, 3)}
+
+
+NO_STATS = {"re_pos": float("nan"), "neff": float("nan"), "loo_bits": float("nan"), "merge_js": float("nan")}
+
+
 def _node(x):
     """Node x's members (the union's bottom-k), split, and if there are enough, its weefam built, cut and tested."""
     G = W_G
@@ -595,8 +618,9 @@ def _node(x):
     r = {"wins": wins, "est": est, "tr": [m for m in mem if wf.is_train(m[0])],
          "te": [m for m in mem if not wf.is_train(m[0])], "hmm": None}
     if len(r["tr"]) >= wf.MIN_TRAIN and len(r["te"]):
-        r["hmm"], r["spans"] = wf.build_trim([_region(m, wf.CONTEXT)[0] for m in r["tr"]], by="re", width=wf.WIDTH,
-                                             ere=wf.ERE, spans=True)
+        r["hmm"], r["spans"], aln = wf.build_trim([_region(m, wf.CONTEXT)[0] for m in r["tr"]], by="re",
+                                                  width=wf.WIDTH, ere=wf.ERE, spans=True, aln=True)
+        r["stats"] = _stats(x, r["hmm"], aln, rows, r["tr"])
         r["frags"] = wf.read_fragments([_region(m, st.W // 2) for m in r["te"]])
         r["sc"] = wf.region_scores(r["hmm"], r["frags"])
         e = r["hmm"].evalue_parameters
@@ -619,8 +643,8 @@ def _children_win(x, r):
 
 def _weefam(x):
     """Build, cut and test the weefam of node x. Returns ((row dict, hmm or None, chaining data), None), or
-    (None, (left, right)) if x is a merge that fails self-recall, or (row dict, (left, right)) if it passes below
-    MERGE_CMP and its children do better: its children are tried instead."""
+    (row dict, (left, right)) if x is a merge that fails self-recall, or passes below MERGE_CMP and its children do
+    better: its children are tried instead."""
     G = W_G
     n, ann = G["n"], G["ann"]
     r = _node(x)
@@ -630,11 +654,11 @@ def _weefam(x):
             "M": 0, "cut": float("nan"), "fp_expected": float("nan"), "recall": float("nan"), "accepted": False,
             "provisional": False,
             "lowc": round(float(np.mean([wf.entropy(_region(m, 0)[0]) < wf.LOWC_BITS for m in tr + te])), 3)
-            if tr or te else float("nan")}
+            if tr or te else float("nan"), **NO_STATS}
     out = chain = None
     if r["hmm"] is not None:
         hmm, cut, rec = r["hmm"], r["cut"], r["recall"]
-        info.update(M=hmm.M, cut=cut, fp_expected=wf.E_CUT, recall=rec, accepted=rec >= wf.SELF_MIN)
+        info.update(M=hmm.M, cut=cut, fp_expected=wf.E_CUT, recall=rec, accepted=rec >= wf.SELF_MIN, **r["stats"])
         kids = (int(ann["left"][x - n]), int(ann["right"][x - n])) if x >= n else None
         if kids and info["accepted"] and rec < wf.MERGE_CMP and _children_win(x, r):
             return info, kids  # ponytail: children rebuilt in their own tasks; pass them on if costly
@@ -652,12 +676,14 @@ def _weefam(x):
                  + [(x, m[0], m[1], m[2], -1, -1, 0, float(v), n_) for m, v, n_ in zip(te, r["sc"], plen[len(tr):])],
                  "windows": [(x, w) for w in wins]}
     if not info["accepted"] and x >= n:  # merge rejected: its children are tried instead (wbuild queues them)
-        return None, (int(ann["left"][x - n]), int(ann["right"][x - n]))
+        return info, (int(ann["left"][x - n]), int(ann["right"][x - n]))
     if not info["accepted"] and info["lowc"] < 0.5:  # a single window: provisional, for the recruit round
         if out is not None and info["recall"] >= wf.PROV_MIN:  # a near-miss
             info["provisional"] = True
         elif out is None and len(tr) + len(te) >= wf.PROV_MEMBERS:  # too small to test: built on every member
-            out = wf.build_trim([_region(m, wf.CONTEXT)[0] for m in tr + te], by="re", width=wf.WIDTH, ere=wf.ERE)
+            out, aln = wf.build_trim([_region(m, wf.CONTEXT)[0] for m in tr + te], by="re", width=wf.WIDTH,
+                                     ere=wf.ERE, aln=True)
+            info.update(_stats(x, out, aln, None, tr + te))  # a single window: no merge columns
             e = out.evalue_parameters
             cut = wf.e_cut(e.f_lambda, e.f_tau, z=G["z"])
             out.name = f"{W_G.get('prefix', 'wee')}{x}"
@@ -749,9 +775,15 @@ def wbuild(a):
                 hmm.write(pf)
     write_chain(d / f"weefams_{a.batch}.chain.npz", [r for r in res if r[0]["accepted"]], t.get("win_cols"),
                 t["seg_prof"])
+    # merges replaced by their children (accepted False: failed self-recall; True: gave way under MERGE_CMP); WCOLLECT
+    # joins them into weefams.merges.tsv, the record of the tree's built nodes that no weefam row holds
+    merged = [r for r, kids in done.values() if kids is not None]
+    with open(d / f"merges_{a.batch}.tsv", "w") as g:
+        g.write("\t".join(cols) + "\n")
+        g.writelines("\t".join(str(r[k]) for k in cols) + "\n" for r in merged)
     acc = sum(r[0]["accepted"] for r in res)
     prov = sum(r[0]["provisional"] for r in res)
-    gave_way = sum(r is not None and kids is not None for r, kids in done.values())
+    gave_way = sum(r["accepted"] for r in merged)
     print(f"wbuild b{a.batch}: {len(nodes):,} candidates -> {len(res):,} tested, {acc:,} weefams accepted, "
           f"{prov:,} provisional; {gave_way:,} merges gave way to their children")
 
@@ -769,7 +801,10 @@ def wcollect(a):
     if parts:
         np.savez_compressed(d / "weefams.chain.npz", **{k: np.concatenate([z[k] for z in parts]) for k in parts[0].files})
     open(d / "weefams.tsv", "w").writelines(lines)
-    rows = [ln.rstrip("\n").split("\t") for ln in lines]
+    mt = sorted(d.glob("merges_*.tsv"), key=lambda f: int(f.stem.split("_")[1]))
+    open(d / "weefams.merges.tsv", "w").writelines(
+        ln for i, t in enumerate(mt) for j, ln in enumerate(open(t)) if i == 0 or j > 0)
+    rows =[ln.rstrip("\n").split("\t") for ln in lines]
     hdr, body = rows[0], rows[1:]
     acc = [r for r in body if r[hdr.index("accepted")] == "True"]
     rec = np.array([float(r[hdr.index("recall")]) for r in acc])
@@ -836,9 +871,12 @@ def tile_plan(a):
     keep = nth < TILE_COVERERS
     covers = np.full((len(u), TILE_COVERERS), -1, np.int64)
     covers[pw[keep], nth[keep]] = u[pc[keep]]
-    # held-out members of the candidates: the TILE_HELD lowest hashes each
+    # held-out members of the candidates and their coverers (scored by the candidates: tile_rev.npz), the TILE_HELD
+    # lowest hashes each
+    held = isc.copy()
+    held[np.searchsorted(u, covers[isc][covers[isc] >= 0])] = True
     te = np.flatnonzero(z["train"] == 0)
-    te = te[isc[np.searchsorted(u, z["wee"][te])]]
+    te = te[held[np.searchsorted(u, z["wee"][te])]]
     te = te[np.lexsort((wf.h53(z["protein"][te]), z["wee"][te]))]
     w = z["wee"][te]
     te = te[np.arange(len(te)) - np.searchsorted(w, w) < TILE_HELD]
@@ -847,7 +885,7 @@ def tile_plan(a):
                         covers=covers[cand], held_wee=z["wee"][te], held_protein=z["protein"][te],
                         held_lo=z["lo"][te], held_hi=z["hi"][te])
     print(f"tile-plan: {len(u):,} weefams, {len(cand):,} candidates (>= {TILE_COVER} of cores covered), "
-          f"{len(te):,} held-out members to check")
+          f"{held.sum() - len(cand):,} more coverers, {len(te):,} held-out members to check")
 
 
 def tile_frags(a):
@@ -888,7 +926,8 @@ def hmm_offsets(path):
 
 
 def _tile_check(job):
-    """Hits (at each model's cut) of a candidate's fragments: row 0 by the candidate, then by each coverer."""
+    """Hits (at each model's cut) of a weefam's fragments: row 0 by itself, then by each of the others (TILE: a
+    candidate's by its coverers; tile_rev.npz: a coverer's by the candidates it covers)."""
     x, covers, frs = job
     G = T_G
     reg = [(s, 1, len(s)) for s in frs]
@@ -906,7 +945,9 @@ def tile(a):
     """Check each candidate: its held-out fragments scored by itself and its coverers, each at its own cut. In rank
     order (larger first, so a coverer's fate is known), a candidate is dropped if its kept coverers miss < a.miss of
     its fragments (found by it and by none of them). Writes weefams.tiled.hmm (the kept weefams), tile.tsv (every
-    candidate) and tile_hits.npz (the hits); given tile_hits.npz it only decides again, e.g. at another --miss."""
+    candidate) and tile_hits.npz (the hits); given tile_hits.npz it only decides again, e.g. at another --miss.
+    Also tile_rev.npz, the other direction, for the record (docs/weefams-hierarchy.md, H2): each coverer's held-out
+    fragments by itself (row 0) and by each candidate it covers (rows 1.., ids in `who`)."""
     d = Path(a.dir)
     p = dict(np.load(d / "tile_plan.npz"))
     frs = defaultdict(list)
@@ -930,6 +971,21 @@ def tile(a):
         np.savez_compressed(hp, cand=np.array(list(hits), np.int64), rows=np.array([h.shape[0] for h in hv], np.int64),
                             cols=np.array([h.shape[1] for h in hv], np.int64),
                             bits=np.concatenate([h.ravel() for h in hv]) if hv else np.zeros(0, bool))
+    rp = d / "tile_rev.npz"
+    if not rp.exists():
+        by_c = defaultdict(list)
+        for x, cs in covers.items():
+            for c in cs:
+                by_c[c].append(x)
+        rjobs = [(c, xs, frs[c]) for c, xs in by_c.items() if frs[c]]
+        with ProcessPoolExecutor(PROCS, mp_context=mp.get_context("fork")) as pool:
+            rev = list(pool.map(_tile_check, rjobs, chunksize=8))
+        np.savez_compressed(rp, cov=np.array([c for c, _ in rev], np.int64),
+                            rows=np.array([h.shape[0] for _, h in rev], np.int64),
+                            cols=np.array([h.shape[1] for _, h in rev], np.int64),
+                            who=np.array([x for _, xs, _ in rjobs for x in xs], np.int64),
+                            bits=np.concatenate([h.ravel() for _, h in rev]) if rev else np.zeros(0, bool))
+        print(f"tile: {len(rjobs):,} coverers' fragments scored by the candidates they cover")
     dropped, rows = set(), []
     for x in p["cand"][np.argsort(p["rank"])].tolist():
         if x not in hits:  # no held-out fragments: kept

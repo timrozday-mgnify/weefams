@@ -140,7 +140,9 @@ The cut is the score at which 0.01 false positives are expected over Z = 10⁹ t
    - scores read-length fragments of the held-out members;
    - keeps the weefam if held-out recall at the cut is ≥ 0.5. Otherwise its two children are tried, recursively.
    - The cut is written as the HMM's GA line.
-6. **wcollect:** writes `weefams.hmm` and `weefams.tsv`. The table has per candidate tested: node, windows, profiles, estimated members (KMV), training and held-out counts, length, cut, expected false positives, recall and accepted.
+6. **wcollect:** writes `weefams.hmm` and `weefams.tsv`. The table has per candidate tested: node, windows, profiles, estimated members (KMV), training and held-out counts, length, cut, expected false positives, recall and accepted; `provisional` and `lowc`; and the information columns
+   `re_pos`, `neff`, `loo_bits` and `merge_js` (weefams-review.md, R8). WBUILD also writes `merges_<batch>.tsv`, the
+   merges replaced by their children (failed or given way), joined by WCOLLECT into `weefams.merges.tsv`.
 7. **Chaining data** (`weefams.chain.npz`, from wbuild and wcollect): everything a later chaining, trimming or seed-refinement step needs, for the accepted weefams.
    - **members:** `wee` (node id, the HMM's name without "wee"), `protein` (global id, its position in the input FASTA), `lo`–`hi` (the member's residues from the occurrences), `core_lo`–`core_hi` (training members: the residues aligned to the weefam's first and last column; −1 for held-out), `train`, and `score` (held-out: best bits on its read fragment).
    - **windows:** `win_wee`, `window`, `profile`, and `col_lo`–`col_hi` (the window's columns in its initial profile; split-profiles now records profile lengths).
