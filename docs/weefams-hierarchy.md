@@ -200,13 +200,36 @@ On pfam m25's TILE outputs, after H2:
     drops some.
 - **Cost:** about 0.05 CPU-s a merged build, 0.10–0.11 CPU-h for the sample (4,372–6,691 builds), and under a
   minute's wall time on 10 cores.
-- **Not covered:**
-  - groups above 30 weefams (only merge counts there);
-  - the largest groups: dense linkage on 45,628 weefams doesn't fit, so at H 0.7 they need a sparse linkage
-    (`segjoin`'s);
-  - the effect on R7's recruitment.
-- **So far:** WMERGE matches TILE on what it keeps, and it builds the next tree level. Adopt it as a stage only if
-  Stage B (R7) shows merged models recruit more than the models TILE keeps. Until then, TILE stays.
+- **These groups were wrong, and so was this comparison.**
+  - Grouping by components of strong pairs is single linkage: it chained 45,628 weefams into one group at H 0.7.
+  - Counting fragments inside a group misses TILE's coverers outside it.
+  - The run below replaces both.
+
+**Rerun with sparse linkage and a global comparison (2026-12-05, every subtree, T 0.1):**
+- **The linkage:** `segjoin.linkage` (exposed from the Rust NN-chain VTREE uses: memory follows the edges) over all
+  96,171 scored weefams and 322,119 pairs takes 0.3 s.
+- **The jobs:** each subtree below H is independent. Below 0.5 there are 22,581 subtrees, median 2 weefams, max 9;
+  below 0.7, 24,456, max 12.
+- **The measure:** every scored weefam's own held-out fragments (3.54 M), found by the models each method keeps for
+  it. TILE's are the weefam itself if kept, and its kept coverers. WMERGE's is its final model.
+
+| | models | fragments found | CPU |
+| --- | ---: | ---: | ---: |
+| every weefam, untiled | 96,171 | 0.730 | |
+| **TILE** (`--miss` 0.1) | **52,124** | **0.757** | 0.5 h (both directions) |
+| WMERGE, H 0.5 | 71,965 | 0.720 | 0.50 h (27,066 builds; 24,206 accepted) |
+| WMERGE, H 0.7 | 65,140 | 0.715 | 0.72 h (37,544 builds; 31,031 accepted) |
+
+- **TILE is better on both counts:** fewer models, and more found than even the untiled weefams. Its coverers find
+  fragments that the covered weefam misses.
+- **Why WMERGE loses:**
+  - Its pairs are symmetric (mean cross-recall). TILE's are containment: a large coverer finding a small weefam's
+    fragments, whatever the small one finds of the large.
+  - Each merged model loses a median 2–3% of its children's fragments (p10 −11 to −14%).
+- **Verdict: WMERGE is not adopted; TILE stays.**
+- **For the hierarchy:** at this level the right operation is absorption (a containing node keeps its model and takes
+  the contained node's members as recruits), not a symmetric merge with a rebuilt model. That is what TILE plus
+  Stage B's recruitment already do.
 
 ### H4. `loo_bits` as a pre-test triage in WBUILD (measure first)
 
@@ -245,7 +268,8 @@ On pfam m25's TILE outputs, after H2:
 - **Change:** score window models against other windows' member cores (short against short, kfpfam's best case) and
   add those edges beside the shared-protein edges.
 - **Reaches:** pairs that no shared core links, which TILE's edges can't.
-- **Do it only if:** H3 shows merged models beat dropping.
+- **H3 showed merged models don't beat dropping (TILE).** So these edges would serve absorption: TILE's coverer
+  relation for pairs that share no cores. They wouldn't serve symmetric merges.
 - **Cost:** pessimistically, extrapolated from the unit above: profiles × cores × residues × 10⁻⁸ CPU-s. Measure on
   the 1 M test's rung-1 library first, as `weefams-hpc-plan.md` B3 says.
 
@@ -257,10 +281,51 @@ On pfam m25's TILE outputs, after H2:
   - the join's buckets are already bounded by `SEGJOIN_MAX_BYTES`;
   - RAC-style parallel rounds.
 - **Decide from:** the 10% ladder trial's VTREE memory.
+- **The linkage itself is not the problem** (synthetic graphs, `segjoin.linkage`, 3.4 edges a node, one core): 10⁵
+  nodes 0.2 s / 0.1 GB, 10⁶ 3.1 s / 0.5 GB, 10⁷ 42 s / 3.5 GB; 10⁶ nodes at 20 edges a node 11 s / 2.9 GB. It is
+  linear, so 10⁸ nodes would take about 7 minutes and 35 GB. VTREE's 103.5 GB is the join (finding the pairs), not
+  the linkage.
+
+## Scaling to full scale (local measurements, 2026-12-05)
+
+**How many weefams.**
+- The subsets are 5.0 M MGnify90 representatives each: whole 30% groups, about 0.3% of the 1.66 × 10⁹.
+- Each gives about 10⁵ weefams: pfam m25 99,650 (55,603 after TILE), dark 106,135 over three rungs.
+- Scaled linearly, full scale is about 3 × 10⁷ weefams before tiling. That is an upper bound: across all of MGnify,
+  homologous families meet, and TILE and Stage B fold them together.
+- So the range is 10⁶–3 × 10⁷.
+
+**Cost per 10⁶ weefams, measured on pfam m25:**
+
+| stage | per 10⁶ weefams | memory | how it scales | at 3 × 10⁷ |
+| --- | --- | --- | --- | --- |
+| WBUILD (FAMSA, hmmbuild, test, information columns) | about 320 CPU-h (pfam; one batch extrapolated) | per batch | linear, parallel | about 10⁴ CPU-h |
+| TILE_PLAN (`cover_by` over every training core) | 0.2 CPU-h | 2.5 GB for 28.7 M member rows (about 88 B a row): **25 GB per 10⁶ weefams in one process** | linear, single process | 750 GB: needs splitting |
+| TILE_FRAGS + TILE, both directions | about 5 CPU-h | small | linear, parallel | about 150 CPU-h |
+| WMERGE, had it been adopted | about 7.5 CPU-h | small | linear: subtrees ≤ 12 weefams | about 230 CPU-h |
+| sparse linkage over the scored pairs | seconds | about 0.35 GB per 10⁶ | linear | minutes, 10 GB |
+
+**For scale:** SEARCH took 281 CPU-h on pfam m25 and 0.6 on dark. Scaled linearly by 330, that is 10⁵ and 200
+CPU-h. The search's real cost follows hits, so the ladder's exclusions and `--sample` decide it (`weefams-fullscale.md`).
+
+**Suitable for full scale:**
+- **TILE: yes, once TILE_PLAN is split.**
+  - `cover_by` compares cores on one protein, so it splits by protein hash. Each part writes its per-weefam counts:
+    cores covered, and cores per (candidate, coverer).
+  - Summing the parts gives the same plan. The rank (training cores per weefam) is computed first, from the
+    `train` column alone.
+  - Below about 5 × 10⁶ weefams (125 GB) a single high-memory node does it as it is.
+- **The information columns and `weefams.merges.tsv`: yes.** They add 2–6% to WBUILD and one file.
+- **TILE in both directions: yes.** It adds about 40% to TILE's search, which is small. It is kept as the record of
+  the pairs, since WMERGE isn't adopted.
+- **WMERGE: no.** It is cheap enough and scales linearly, but it loses to TILE on quality (H3).
+- **Sparse linkage:** fits any size here; VTREE's join is the part to watch (H7).
 
 ### Not adopted
 
 - **Strict global greedy order** with a search after each merge: serial, and 10⁶–10⁹ times the cost of a round.
 - **Proteins as leaves:** MGnify's clusterings already do that level for free.
+- **WMERGE, a symmetric bottom-up merge of TILE's pairs with rebuilt models (H3):** it keeps more models than TILE
+  and finds less (0.715–0.720 against 0.757).
 - **`merge_js` to decide rebuilds:** R8 found it doesn't identify merges that give way to their children. A
   doubling rule (rebuild when a node has doubled in members) is the alternative, if rebuilds ever dominate.

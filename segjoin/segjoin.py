@@ -4,6 +4,7 @@ Build first: (cd segjoin && cargo build --release)
 
     import segjoin
     merges, stats = segjoin.tree(seg, prot, n_seg, frac=0.05, floor=0.05)
+    merges = segjoin.linkage(n, a, b, sim)   # the linkage alone, on given edges
     # merges: (n_seg - 1) x 3 array of (kept id, absorbed id, height); heights are average-linkage
     # distances 1 - mean Jaccard; component roots are joined at height 1.
     # stats: occurrences kept, pair work, edges above the floor, key buckets used.
@@ -36,6 +37,8 @@ _LIB.sj_tree_vertical.argtypes = [ctypes.c_uint64, _P, _P, _P, _P, _P, ctypes.c_
 _LIB.sj_tree_vertical.restype = ctypes.c_uint64
 _LIB.sj_window_bottom.argtypes = [ctypes.c_uint64, _P, _P, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, _P, _P]
 _LIB.sj_window_bottom.restype = None
+_LIB.sj_linkage.argtypes = [ctypes.c_uint32, ctypes.c_uint64, _P, _P, _P, _P, _P, _P]
+_LIB.sj_linkage.restype = ctypes.c_uint64
 _LIB.sj_annotate.argtypes = [ctypes.c_uint32, ctypes.c_uint64, _P, _P, _P, ctypes.c_uint64, _P, _P, _P,
                              ctypes.c_uint32, ctypes.c_uint32, _P, _P, _P, _P, _P]
 THREADS = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1  # Slurm: the job's CPUs
@@ -67,6 +70,19 @@ def tree(seg, prot, n_seg, frac=1.0, floor=0.0, max_np=0, threads=THREADS, max_b
         raise MemoryError(f"segjoin: the edges need ~{int(st[0]) / 2**30:.1f} GB "
                           f"(limit {max_bytes / 2**30:.1f} GB); lower frac, raise floor or set max_np")
     return np.c_[a[:k], b[:k], h[:k]], dict(zip(("kept", "work", "edges", "buckets"), st.tolist()))
+
+
+def linkage(n, a, b, sim):
+    """Exact average linkage on a sparse graph of n nodes: edges (a[i], b[i]) with similarity sim[i], missing
+    pairs 0. Merges (kept id, absorbed id, height 1 - mean similarity) in a valid order, n - 1 of them
+    (component roots joined at height 1). No dense matrix: memory follows the edges."""
+    a, b = (np.ascontiguousarray(x, np.uint32) for x in (a, b))
+    s = np.ascontiguousarray(sim, np.float32)
+    m = max(n - 1, 0)
+    oa, ob, oh = np.zeros(m, np.uint32), np.zeros(m, np.uint32), np.zeros(m, np.float32)
+    k = _LIB.sj_linkage(n, len(a), a.ctypes.data, b.ctypes.data, s.ctypes.data, oa.ctypes.data, ob.ctypes.data,
+                        oh.ctypes.data)
+    return np.c_[oa[:k], ob[:k], oh[:k]]
 
 
 def window_bottom(seg, prot, n_seg, k, threads=THREADS):
@@ -148,7 +164,19 @@ def _selftest():
     mv, sv = tree(occ4[:, 0], occ4[:, 1], n, lo=occ4[:, 2], hi=occ4[:, 3], prof_of_seg=prof)
     hs = np.sort(mv[:, 2])
     assert np.allclose(hv[hv < 1], hs[hs < 1], atol=1e-4), (hv[:5], hs[:5])
-    print(f"ok: {n - 1} merges match the dense linkage (protein and vertical rules); {st}; vertical {sv}")
+    # linkage alone on a sparse random graph, against the dense one (missing pairs: distance 1)
+    m = 300
+    ea, eb = rng.integers(0, m, 2000), rng.integers(0, m, 2000)
+    k = ea < eb
+    ea, eb = np.unique(np.c_[ea[k], eb[k]], axis=0).T
+    es = rng.random(len(ea)).astype(np.float32)
+    Dl = np.ones((m, m), np.float32)
+    Dl[ea, eb] = Dl[eb, ea] = 1 - es
+    hd = np.sort([x[2] for x in segtree.linkage(Dl, "average")])
+    hl = np.sort(linkage(m, ea, eb, es)[:, 2])
+    assert np.allclose(hd, hl, atol=1e-4), (hd[:5], hl[:5])
+    print(f"ok: {n - 1} merges match the dense linkage (protein and vertical rules); {st}; vertical {sv}; "
+          f"linkage alone on {len(ea):,} edges")
 
 
 if __name__ == "__main__":

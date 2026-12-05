@@ -492,6 +492,26 @@ pub fn average_linkage(n: usize, edges: &[(u32, u32, f32)]) -> Vec<(u32, u32, f3
     merges
 }
 
+/// C ABI: `average_linkage` alone, on given edges (a, b, similarity). out_* hold n - 1 merges.
+///
+/// # Safety
+/// ea, eb, es point to n_edge values; out_* to n - 1 values.
+#[no_mangle]
+pub unsafe extern "C" fn sj_linkage(n: u32, n_edge: u64, ea: *const u32, eb: *const u32, es: *const f32,
+                                    out_a: *mut u32, out_b: *mut u32, out_h: *mut f32) -> u64 {
+    let k = n_edge as usize;
+    let (ea, eb, es) = (std::slice::from_raw_parts(ea, k), std::slice::from_raw_parts(eb, k),
+                        std::slice::from_raw_parts(es, k));
+    let edges: Vec<(u32, u32, f32)> = (0..k).map(|i| (ea[i], eb[i], es[i])).collect();
+    let m = average_linkage(n as usize, &edges);
+    for (i, &(a, b, h)) in m.iter().enumerate() {
+        *out_a.add(i) = a;
+        *out_b.add(i) = b;
+        *out_h.add(i) = h;
+    }
+    m.len() as u64
+}
+
 /// C ABI: build the tree. out_a / out_b / out_h hold n_seg - 1 merges; stats[0..3] = occurrences
 /// kept, pair work, edges above the floor, buckets. Returns the number of merges written, or
 /// u64::MAX if the edges would need more than max_bytes (stats[0] then holds the estimate).

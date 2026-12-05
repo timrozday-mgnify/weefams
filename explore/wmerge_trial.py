@@ -1,21 +1,21 @@
 """H3 (docs/weefams-hierarchy.md): a bottom-up merge level over TILE's scored pairs, against TILE's drop.
 
-  python explore/wmerge_trial.py DIR [--groups N] [--hcut H] [--tol T] [--seed S] [--prefix P]
+  python explore/wmerge_trial.py DIR [--groups N] [--largest L] [--hcut H] [--tol T] [--seed S] [--prefix P]
 
 DIR: a finished TILE directory run with both directions (tile_plan.npz, tile_hits.npz, tile_rev.npz, tile.tsv,
 frags_*.pkl, weefams.hmm, weefams.tsv, weefams.chain.npz, proteins.json and its FASTA).
 
 1. Similarity of a (candidate, coverer) pair: the mean of the two cross-recalls (each one's model, at its own cut, on
-   the other's <= 50 held-out fragments). Groups: components of pairs with similarity > 1 - H (every
-   merge below H has such a pair between its sides); linkage inside a group uses all its pairs.
-2. Per group, average linkage on 1 - similarity (missing pairs 0), and bottom-up, lowest height first, while the
-   height is < H: build the merged model as WBUILD does (FAMSA of both nodes' training regions with context, hull
+   the other's <= 50 held-out fragments). Exact average linkage on 1 - similarity over all scored pairs at once
+   (segjoin's sparse NN-chain: missing pairs 0, no dense matrix); groups are its subtrees below H.
+2. Per group, bottom-up in linkage order, while the height is < H: build the merged model as WBUILD does (FAMSA of both nodes' training regions with context, hull
    trimmed to 40-100 columns, cut for 1e9 proteins). Accept it if it finds >= as many of the union of its
    children's held-out fragments as the children together (each child's model on both sides), less T of the union. A failed merge, and
    everything above it, stays split.
-3. For groups of <= 30 weefams, every leaf model and every final model scores all the group's fragments: fragments
+3. Globally, over every scored weefam's own held-out fragments: found by TILE's models for it (itself if kept, its
+   kept coverers) and by WMERGE's (its final model). Then, for groups of <= 30 weefams, every leaf model and every final model scores all the group's fragments: fragments
    found by TILE's kept weefams, by WMERGE's final models, and by all leaves, with the model counts.
-Groups are sampled (N, by seed) and run in parallel; prints totals.
+Groups are sampled (N, by seed, always the L largest) and run in parallel; prints totals.
 """
 import argparse
 import io
@@ -32,7 +32,9 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase4"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "segjoin"))
 import pyhmmer  # noqa: E402
+import segjoin  # noqa: E402
 import segtree  # noqa: E402
 import stages  # noqa: E402
 import weefams as wf  # noqa: E402
@@ -74,10 +76,8 @@ def run_group(job):
     t0 = time.process_time()
     idx = {w: i for i, w in enumerate(ws)}
     n = len(ws)
-    D = np.ones((n, n))
-    for (a, b), s in pairs.items():
-        D[idx[a], idx[b]] = D[idx[b], idx[a]] = 1 - s
-    merges = segtree.linkage(D, "average") if n > 1 else []
+    pa, pb = (np.array([idx[e[k]] for e in pairs], np.int64) for k in (0, 1))
+    merges = segjoin.linkage(n, pa, pb, np.array(list(pairs.values()), np.float32)).tolist() if n > 1 else []
     node = {}  # id -> dict(model, cut, frags, found, train, leaves)
     for i, w in enumerate(ws):
         m = load_hmm(w)
@@ -110,7 +110,14 @@ def run_group(job):
             alive.add(x)
             rep[int(ca)] = x
             node[x] = dict(model=model, cut=cut, frags=fr, found=mine, train=tr, leaves=A["leaves"] + B["leaves"])
-    out = dict(n=n, merges=rec, final=len(alive), builds=nb)
+    per = []  # (weefam, its held-out fragments found by its final model, its fragments)
+    for x in alive:
+        o = 0
+        for w in node[x]["leaves"]:
+            k = len(G["frags"].get(w, []))
+            per.append((w, int(node[x]["found"][o:o + k].sum()), k))
+            o += k
+    out = dict(n=n, merges=rec, final=len(alive), builds=nb, per=per)
     if n <= SMALL:  # the three choices on all the group's fragments
         allf = [s for w in ws for s in G["frags"].get(w, [])]
         leaf = np.array([found(node[i]["model"], node[i]["cut"], allf) for i in range(n)])
@@ -128,6 +135,7 @@ def main():
     ap.add_argument("--groups", type=int, default=2000)
     ap.add_argument("--hcut", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--largest", type=int, default=0)  # always include the L largest subtrees
     ap.add_argument("--tol", type=float, default=0.0)  # accept a merge missing < tol of the union's fragments
     ap.add_argument("--prefix", default="wee_m25_")
     a = ap.parse_args()
@@ -151,31 +159,33 @@ def main():
     for (u, v), s in cross.items():
         if (v, u) in cross and u < v:
             sim[(u, v)] = (s + cross[(v, u)]) / 2
-    par = {}
-
-    def find(u):
-        while par.setdefault(u, u) != u:
-            par[u] = par[par[u]]
-            u = par[u]
-        return u
-    for (u, v), s in sim.items():  # a merge below hcut needs a pair above 1 - hcut between its sides
-        if s > 1 - a.hcut:
-            par[find(u)] = find(v)
+    # one sparse average linkage over every scored pair (segjoin, memory follows the edges), then its subtrees
+    # below H: each is an independent job (merges are only tried below H)
+    ids = np.array(sorted({w for e in sim for w in e}), np.int64)
+    ea, eb = (np.searchsorted(ids, [e[k] for e in sim]) for k in (0, 1))
+    tl = time.time()
+    lk = segjoin.linkage(len(ids), ea, eb, np.array(list(sim.values()), np.float32))
+    lab = np.array(segtree.fcluster([(int(x), int(y), h) for x, y, h in lk], len(ids), np.nextafter(a.hcut, 0)))
+    tl = time.time() - tl
     groups = defaultdict(list)
-    for u in list(par):
-        groups[find(u)].append(u)
-    gl = sorted(groups.values(), key=len)
+    for i, c in enumerate(lab.tolist()):
+        groups[c].append(int(ids[i]))
+    gl = sorted((g for g in groups.values() if len(g) > 1), key=len)
     sizes = np.array([len(g) for g in gl])
     print(f"{len(sim):,} pairs scored both ways, {(np.array(list(sim.values())) >= 0.5).mean():.3f} at >= 0.5; "
-          f"{len(gl):,} groups of {sizes.sum():,} weefams (median {np.median(sizes):.0f}, max {sizes.max():,})")
+          f"linkage over {len(ids):,} weefams in {tl:.1f} s; {len(gl):,} subtrees below {a.hcut} of "
+          f"{sizes.sum():,} weefams (median {np.median(sizes):.0f}, p99 {np.percentile(sizes, 99):.0f}, "
+          f"max {sizes.max():,})")
     rng = np.random.default_rng(a.seed)
-    pick = sorted(rng.choice(len(gl), min(a.groups, len(gl)), replace=False).tolist())
+    rest = rng.permutation(len(gl) - a.largest)[:max(a.groups - a.largest, 0)]
+    pick = sorted(rest.tolist() + list(range(len(gl) - a.largest, len(gl))))
     gs = [sorted(gl[i]) for i in pick]
     need = {w for g in gs for w in g}
+    cl = dict(zip(ids.tolist(), lab.tolist()))
     gp = defaultdict(dict)
     for (u, v), s in sim.items():
-        if u in need and v in par and find(u) == find(v):
-            gp[find(u)][(u, v)] = s
+        if u in need and cl[u] == cl[v]:
+            gp[cl[u]][(u, v)] = s
     z = np.load(d / "weefams.chain.npz")
     tr = (z["train"] == 1) & np.isin(z["wee"], list(need))
     train = defaultdict(list)
@@ -199,7 +209,7 @@ def main():
              train=train, seq=seq, frags=frags, hcut=a.hcut, tol=a.tol,
              dropped={int(r["node"]) for r in tt if r["dropped"] == "True"})
     print(f"loaded {len(gs):,} sampled groups ({len(need):,} weefams), {time.time() - t0:.0f} s", flush=True)
-    jobs = [(g, gp[find(g[0])]) for g in gs]
+    jobs = [(g, gp[cl[g[0]]]) for g in gs]
     jobs.sort(key=lambda j: -len(j[0]))  # largest first
     procs = int(os.environ.get("STAGE_CPUS", os.cpu_count()))
     with ProcessPoolExecutor(procs, mp_context=mp.get_context("fork")) as pool:
@@ -222,6 +232,30 @@ def main():
             if s.any():
                 print(f"  merges of {lo}-{hi if hi < 10 ** 9 else 'more'} weefams: {s.sum():,}, "
                       f"accepted {m[s, 5].astype(bool).mean():.2f}")
+    # global: every scored weefam's own held-out fragments, found by TILE's models for it (itself if kept, its kept
+    # coverers) and by WMERGE's (its final model, or itself), over the same fragments
+    tile = {}
+    for r in tt:
+        if int(r["held"]):
+            h = int(r["held"])
+            f = float(r["coverers"]) + (float(r["missed"]) if r["dropped"] == "False" else 0.0)
+            tile[int(r["node"])] = (round(f * h), h)
+    for c, r, cl, b in zip(rev["cov"], rev["rows"], rev["cols"], np.split(rev["bits"], cuts)):
+        if int(c) not in tile:
+            tile[int(c)] = (int(b.reshape(r, cl)[0].sum()), int(cl))
+    wm = {w: (f, k) for g in res for w, f, k in g["per"]}
+    own = dict(tile)  # outside the sampled subtrees: itself
+    for x, h in fwd.items():
+        own[x] = (int(h[0].sum()), h.shape[1])
+    U = [w for w in ids.tolist() if w in tile and tile[w][1]]
+    tf = sum(tile[w][0] for w in U)
+    wf_ = sum(wm.get(w, own[w])[0] for w in U)
+    af = sum(own[w][0] for w in U)
+    nf = sum(tile[w][1] for w in U)
+    acc = int(sum(m[:, 5])) if len(m) else 0
+    print(f"\nall {len(U):,} scored weefams ({nf:,} held-out fragments, each weefam's own): found by the weefams "
+          f"themselves {af / nf:.3f}; TILE {tf / nf:.3f} with {sum(w not in G['dropped'] for w in U):,} models; "
+          f"WMERGE {wf_ / nf:.3f} with {len(U) - acc:,} models (sampled subtrees {len(res):,} of {len(gl):,})")
     sm = [g for g in res if "frags" in g]
     if sm:
         t = {k: sum(g[k] for g in sm) for k in ("n", "frags", "all", "tile", "tile_n", "wmerge", "final")}
