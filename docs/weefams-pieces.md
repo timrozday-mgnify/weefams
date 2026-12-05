@@ -229,3 +229,84 @@ Linclust alone, on the 1 M sample's 2,974,306 pieces:
 - the fragment share across the release;
 - how much a 95% rung collapses on a dense sample: a whole 30% group, or a chunk in which every member of each
   representative is present.
+
+## A custom search for fixed-frame pieces (`explore/piece_seeds.py`, 2026-12-05)
+
+Every piece is 100 residues, cut every 50. That fixes what any accepted pair can look like, so much of a general
+search's work can be skipped. Measured on the 100k sample's 376,791 pieces, against MMseqs2 run on all of them against
+themselves: prefilter at `-s 4`, then align at 30% identity and 0.6 coverage of both.
+
+**Where MMseqs2's time goes:** prefilter 105 CPU-s and align 656 CPU-s. Gapped local alignment is 86% of the time.
+- 50.0 M candidates, 133 a piece.
+- 21.8 M accepted pairs from different proteins, 58 a piece.
+
+**What fixed frames allow:**
+- **Offsets are bounded.** Coverage 0.6 of two 100-residue pieces means their start offset is at most 40, and it
+  never exceeded 40. 17% of MMseqs2's candidates lie outside ±45 diagonals and can be dropped before any alignment.
+- **Indels are few, and fewer at high identity:**
+
+  | identity | pairs | no net indel | ≤ 4 | ≤ 8 | ≤ 12 | 99% within |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 30–40% | 4,419,200 | 0.443 | 0.846 | 0.939 | 0.973 | 18 |
+  | 40–50% | 7,017,885 | 0.556 | 0.912 | 0.971 | 0.990 | 12 |
+  | 50–70% | 7,649,406 | 0.744 | 0.960 | 0.990 | 0.996 | 9 |
+  | 70–90% | 2,207,322 | 0.921 | 0.988 | 0.997 | 0.999 | 5 |
+  | 90–100% | 384,590 | 0.989 | 0.999 | 1.000 | 1.000 | 1 |
+
+  Net indel = the change of diagonal from the alignment's start to its end.
+- **So the alignment can be banded along the seed's diagonal, global over the two pieces' overlap.** Full local
+  alignment is not needed. A half-width of 12 covers 99% of pairs at 30–50% identity, 8 at 50–70%, 4 at 70–90%. At
+  ≥ 90%, the identity along the diagonal decides it with no DP at all.
+  - About 2,500 cells a pair at ±12, against about 10,000 for two 100-aa pieces: 4× fewer, and 12× fewer at ±4.
+  - Equal lengths let pairs be aligned side by side in SIMD lanes with no padding. MMseqs2's striped alignment
+    vectorises within one pair.
+- **Seeds can be indexed per protein, not per piece.** Each residue is in two pieces, so indexing pieces doubles the
+  index. A hit between two proteins on one diagonal belongs to the piece pairs covering it, which are fixed by
+  arithmetic.
+
+**Seed rules** (10-letter Murphy alphabet, spaced seeds, matches only on diagonals ≤ 45; 20,000 true pairs, 200,000
+random pairs from different proteins):
+
+| seed | weight | rule | MMseqs2 pairs kept | random pairs passed |
+| --- | ---: | --- | ---: | ---: |
+| 110111 | 5 | one hit | 0.995 | 3.9 × 10⁻¹ |
+| 110111 | 5 | two hits, diagonals within 12 | 0.973 | 6.9 × 10⁻² |
+| 110111 | 5 | hits in two of the three thirds | 0.882 | 3.0 × 10⁻² |
+| 110111 | 5 | two hits + ungapped ≥ 45 | 0.935 | 1.2 × 10⁻³ |
+| 110111 | 5 | two hits + ungapped ≥ 55 | 0.926 | 9.1 × 10⁻⁴ |
+| 1110111 | 6 | two hits | 0.891 | 6.7 × 10⁻³ |
+| 1110111 | 6 | hits in two of the three thirds | 0.715 | 1.7 × 10⁻³ |
+| 1110111 | 6 | two hits + ungapped ≥ 45 | 0.878 | 7.3 × 10⁻⁴ |
+
+The thirds rule requires seed matches in at least two of the query piece's thirds (0–32, 33–65, 66–99), on diagonals
+within 12 of each other. "Ungapped" is the best ungapped BLOSUM62 run (raw score) on the two hits' diagonal.
+- **The thirds rule** cuts random pairs 2–4× against two hits, but loses 9–18% of true pairs: a 30%-identity pair
+  often has no seed in one third.
+  - What it is after is a span. An alignment covering ≥ 0.6 of a piece must cross two thirds. The ungapped run along
+    the two hits' diagonal measures that span directly, and costs ≤ 100 cells.
+  - It does better at both: 0.935 kept at 1.2 × 10⁻³, against 0.882 at 3.0 × 10⁻².
+- **The random rate levels off near 6 × 10⁻⁴**, however high the ungapped bar. The subset is rich in a few Pfam
+  families, so many "random" pairs are real homologues that MMseqs2 capped out. True pairs alone are 1.5 × 10⁻⁴ of
+  all pairs.
+- **Best cheap filter:** weight-5 spaced seeds, two hits on nearby diagonals, then an ungapped run ≥ 45. It keeps 93%
+  of MMseqs2's pairs with about 3× the candidates MMseqs2's prefilter passes (133 a piece).
+
+**Estimate of the gain, all against all on these pieces:**
+- Alignment: banded, side-by-side SIMD over equal lengths, at roughly 4× fewer cells and about 2× from the lanes. 656
+  CPU-s → about 80.
+- Prefilter: an index per protein, and diagonals ≤ 45 only. 105 → about 50.
+- In all, about 5× MMseqs2 on the same task. This is an estimate from cell counts, not a measured implementation.
+
+**Scaling caveat:** an all-against-all filter passes (random rate) × N candidates a piece. At 6 × 10⁹ pieces even
+10⁻⁵ is 6 × 10⁴ a piece, so all against all is out at full scale, however good the seeds.
+- The way through is Linclust's: each piece picks a few minimizers, pieces sharing one are grouped, and each is
+  compared only with its group's centre. That is linear in N.
+- Fixed frames make that comparison cheap. The shared k-mer gives the diagonal, so it is an ungapped identity at ≥ 90%,
+  and a banded alignment of half-width 4–8 at 50–90%.
+- So a custom piece clusterer would be:
+  - minimizer grouping (Linclust);
+  - fixed-diagonal ungapped or banded scoring;
+  - the ladder's consensus representatives between rungs;
+  - kfpfam's filter (profile k-mers, diagonal bar, banded gapped) for the profile rounds, which are the costliest
+    and most useful part. Those profiles are fixed 100-column models searched against 100-residue consensus
+    sequences, with the same ±45 diagonal bound.
