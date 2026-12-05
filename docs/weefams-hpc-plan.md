@@ -84,7 +84,7 @@ output is; otherwise `sort -k1,1`), members named as in `PROTEINS` (MGYP + digit
 - **Watch** each rung's first SEARCH tasks' `occurrences`; `scancel` the head job if the projected sum won't fit.
 - **Bring back** per rung: `results/wcollect/weefams.{hmm,tsv,chain.npz,merges.tsv}`, `results/chain/`,
   `results/initial/pclusters.tsv`, `trace.tsv`, and the tree record for selecting after the run
-  (weefams-hierarchy.md): `results/vtree/{vtree.pkl,wsample.npz}` and `results/wextract/wmembers_*.pkl`. The
+  (weefams-hierarchy.md): `results/vtree/{vtree.pkl,wsample.npz}` and `results/wextract/wocc_*.npz`. The
   `results/` entries are symlinks into `work/`, so copy them before cleaning it.
 
 ### A6. Part C at HPC scale (the `dark` subset)

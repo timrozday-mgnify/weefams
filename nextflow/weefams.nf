@@ -154,6 +154,7 @@ process WEXTRACT {
     path sample
     output:
     path "wmembers_${shard}_*.pkl", emit: members
+    path "wocc_${shard}.npz", emit: occ  // the tree record: sampled members, for building any node after the run
     script:
     "${stage(task.cpus, "wextract --shard ${shard} --of ${params.batches} --dir .")}"
 }

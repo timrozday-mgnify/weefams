@@ -17,7 +17,7 @@ segpipe.py's; global ids make the outputs independent of how the work is split:
 
 Weefams (docs/weefams.md): one search of the initial profiles (round 0), then
   stages.py vtree      --dir D [--hcut H]                          D/vtree.pkl, D/wnodes.npy, D/wsample.npz
-  stages.py wextract   --shard s --of B --dir D                    D/wmembers_{s}_{b}.pkl
+  stages.py wextract   --shard s --of B --dir D                    D/wmembers_{s}_{b}.pkl, D/wocc_{s}.npz
   stages.py wbuild     --batch b --of B --dir D [--z Z]            D/weefams_{b}.hmm, .provisional.hmm, .tsv, .chain.npz
   stages.py wcollect   --dir D                                     D/weefams.hmm, .provisional.hmm, .tsv, .chain.npz, .merges.tsv
   stages.py tile-rank  --dir D                                     D/tile_rank.npz (from the chain files)
@@ -549,6 +549,10 @@ def wextract(a):
     for p, x0, x1 in zip(po[bnd, 1].tolist(), s0.tolist(), s1.tolist()):
         full = seqs[p - sh["offset"]]
         seg[p] = (x0, full[x0 - 1:x1], len(full))  # start, segment, protein length
+    # the tree record for building any node after the run (explore/node_build.py): occurrences only, segments are
+    # cut again from the proteins FASTA (weefams-hierarchy.md)
+    np.savez_compressed(d / f"wocc_{a.shard}.npz", window=occ[:, 0].astype(np.uint32), protein=occ[:, 1],
+                        lo=occ[:, 2].astype(np.uint32), hi=occ[:, 3].astype(np.uint32))
     batch = ws["cand"][occ[:, 0]] % a.of  # wbuild b builds wnodes[b::of]
     o = np.argsort(batch, kind="stable")  # each batch's rows in their order
     bs = np.searchsorted(batch[o], np.arange(a.of + 1))

@@ -99,7 +99,9 @@ cuts, self-recall and any cross-node scores can all be computed afterwards for t
 **The current run already records this.**
 - VTREE's `vtree.pkl` holds the whole average-linkage tree over the windows, every merge up to height 1. With it,
   `wsample.npz` holds each window's sample threshold.
-- WEXTRACT's `wmembers_*_*.pkl` hold each window's sampled members and their sequence segments.
+- WEXTRACT's `wocc_*.npz` hold each window's sampled members as occurrences (window, protein, first and last
+  residue). The sequences come from the proteins FASTA. WBUILD still reads `wmembers_*_*.pkl` (the same members with
+  their segments), but those need not be kept.
 - A node's members are its windows' members (the bottom-k of their union), exactly as WBUILD takes them. The
   training/held-out split is a fixed hash of the protein, so the tests are reproducible.
 
@@ -115,15 +117,17 @@ cuts, self-recall and any cross-node scores can all be computed afterwards for t
 | file | dark m25 | pfam m25 |
 | --- | ---: | ---: |
 | `vtree.pkl` + `wsample.npz` | 4 MB | 27 MB |
-| `wmembers_*_*.pkl` (sampled members with sequence segments) | 0.78 GB | about 18 GB (0.89 GB for 10 of 200 batches) |
+| `wmembers_*_*.pkl` (members with sequence segments; not kept) | 0.78 GB | about 18 GB (0.91 GB for 10 of 200 batches) |
+| `wocc_*.npz` (members as occurrences; kept) | | about 0.9 GB (47 MB for the same 10 batches) |
 
-- **Most of pfam's size is the segments:** about 58 M residues a batch, overlapping, duplicated across windows.
-- **The occurrences alone** (window, protein, first and last residue) are about 16 B each, about 3.8 GB for pfam
-  m25. Segments can be cut again from the proteins FASTA.
-- **At full scale** that is the record to keep, plus the FASTA: of the order of a terabyte if every rung looks like
-  pfam's.
-- **Change, if storage binds:** WEXTRACT writes the occurrences only, and `node_build.py` (and WBUILD) cut the
-  segments from the FASTA.
+**Occurrences only (`wocc_*.npz`, trialled on pfam m25 r6, 2026-12-05).**
+- 10,070,003 occurrences from 10 of 200 build batches: 910 MB as `wmembers`, 47 MB as `wocc`. That is 19× smaller,
+  4.9 B an occurrence (compressed).
+- Writing them took 6.6 s over 11 shards, negligible next to WEXTRACT.
+- `node_build.py --fasta` rebuilt batch 0's 1,227 nodes from `wocc` and the proteins FASTA. Recall was identical in
+  every one. It took 10.1 s against 9.3 s from `wmembers`: reading the FASTA adds about 1 s.
+- So the record per rung is `vtree.pkl`, `wsample.npz`, `wocc_*.npz` and the proteins FASTA. At full scale that is
+  of the order of 50 GB per pfam-like rung, plus the FASTA, which is kept anyway.
 
 **What can't be done afterwards:**
 - Members come from the initial profiles' search. A node's model can't recruit proteins that search didn't find.

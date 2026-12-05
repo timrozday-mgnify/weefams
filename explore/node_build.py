@@ -1,14 +1,16 @@
 """Build and test any node of the vertical tree after the run, from what the run records (weefams-hierarchy.md).
 
   python explore/node_build.py DIR (--nodes X [X ...] | --band LO HI --sample K) [--seed S] [--check TSV ...]
+                               [--fasta FASTA_DIR]
 
 DIR holds VTREE's vtree.pkl and wsample.npz and WEXTRACT's wmembers_*_*.pkl (each window's sampled members and
-their sequence segments). A node's members are its windows' members (the bottom-k of their union), exactly as
+their sequence segments), or with --fasta its wocc_*.npz (the members only; sequences from the proteins FASTA). A node's members are its windows' members (the bottom-k of their union), exactly as
 WBUILD takes them, so any node can be built and tested later: WBUILD's own `_node`, run here on demand.
 --band: K random internal nodes with height in [LO, HI) (e.g. 0.95 1.0: above the cut, never built by WBUILD).
 --check: weefams_*.tsv files from WBUILD; their nodes are rebuilt and the recall compared.
 """
 import argparse
+import json
 import os
 import pickle
 import sys
@@ -39,6 +41,7 @@ def main():
     ap.add_argument("--sample", type=int, default=20)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--check", nargs="*", default=[])
+    ap.add_argument("--fasta", help="directory of proteins.json and its shards: read wocc_*.npz, not wmembers")
     a = ap.parse_args()
     d = Path(a.dir)
     t = pickle.load(open(d / "vtree.pkl", "rb"))
@@ -57,14 +60,29 @@ def main():
     need = {w for x in nodes for w in stages._leaves(int(x), n, ann)}
     t0 = time.time()
     occ, seq = [], {}
-    for f in sorted(d.glob("wmembers_*_*.pkl")):
-        z = pickle.load(open(f, "rb"))
-        m = np.isin(z["occ"][:, 0], list(need))
-        if m.any():
-            occ.append(z["occ"][m])
-            ps = set(np.unique(z["occ"][m, 1]).tolist())
-            seq.update({p: v for p, v in z["seq"].items() if p in ps})
-    occ = np.concatenate(occ).astype(np.int64)
+    if a.fasta:  # the occurrences-only record (WEXTRACT's wocc_*.npz), segments cut from the proteins FASTA
+        for f in sorted(d.glob("wocc_*.npz")):
+            z = np.load(f)
+            m = np.isin(z["window"], list(need))
+            occ.append(np.c_[z["window"][m], z["protein"][m], z["lo"][m], z["hi"][m]].astype(np.int64))
+        occ = np.concatenate(occ)
+        prots = set(np.unique(occ[:, 1]).tolist())
+        fd = Path(a.fasta)
+        for sh in json.load(open(fd / "proteins.json"))["shards"]:
+            off = sh["offset"]
+            for k, ln in enumerate(open(fd / sh["path"])):
+                if k % 2 and k // 2 + off in prots:
+                    s = ln.rstrip("\n")
+                    seq[k // 2 + off] = (1, s, len(s))  # the whole protein: _region clips the same as a segment
+    else:  # WEXTRACT's wmembers_*_*.pkl: members with their sequence segments
+        for f in sorted(d.glob("wmembers_*_*.pkl")):
+            z = pickle.load(open(f, "rb"))
+            m = np.isin(z["occ"][:, 0], list(need))
+            if m.any():
+                occ.append(z["occ"][m])
+                ps = set(np.unique(z["occ"][m, 1]).tolist())
+                seq.update({p: v for p, v in z["seq"].items() if p in ps})
+        occ = np.concatenate(occ).astype(np.int64)
     occ = occ[np.argsort(occ[:, 0], kind="stable")]
     stages.W_G.update(n=n, ann=ann, seg_prof=t["seg_prof"], occ=occ, seq=seq, z=stages.wf.Z_CUT, prefix="wee",
                       thresh=np.load(d / "wsample.npz")["thresh"], by_w=np.searchsorted(occ[:, 0], np.arange(n + 1)))
