@@ -17,8 +17,8 @@
 source ../common.sh
 : "${FROM:?set FROM to the ladder directory (or an earlier recruit round's)}"
 : "${PROTEINS:?set PROTEINS to the ladder's protein FASTA}"
-[[ -f ../weefams_0.15.sif ]] || { echo "no ../weefams_0.15.sif: run 00-container first" >&2; exit 1; }
-here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.15.sif
+[[ -f ../weefams_0.16.sif ]] || { echo "no ../weefams_0.16.sif: run 00-container first" >&2; exit 1; }
+here=$PWD repo=$(cd "$REPO" && pwd) sif=$(cd .. && pwd)/weefams_0.16.sif
 from=$(realpath "$FROM")
 proteins=$(realpath "$(dirname "$PROTEINS")")/$(basename "$PROTEINS")
 dir=$here/$(basename "$from")_s${SAMPLE:-1}

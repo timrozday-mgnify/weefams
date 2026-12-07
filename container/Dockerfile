@@ -1,7 +1,7 @@
 # Segment-tree pipeline image: segjoin (Rust cdylib), kfpfam's filter and shardfa (Rust binaries), Python stages.
 # Build from the repository root, with kfpfam's filter crate as a named context:
 #   docker buildx build -f container/Dockerfile --build-context kfpfam=$HOME/Documents/kfpfam/filter \
-#       --platform linux/amd64 -t weefams:0.15 --load .
+#       --platform linux/amd64 -t weefams:0.16 --load .
 # kfpfam's filter picks AVX-512 (VBMI), AVX2 or SSE4.1 (x86_64) or NEON (aarch64) at run time, so one build per arch.
 # It needs kfpfam's spaced seeds, every diagonal and the tight bound of a band of 15 (9e7bc16 or later), and for
 # SEARCH's Viterbi call FILTER_VITERBI_CAL and the SIMD Viterbi (eff54e4 or later, branch filter-span).
@@ -32,6 +32,11 @@ COPY segjoin/segjoin.py /opt/mgx/segjoin/
 COPY --from=rust /src/segjoin/target/release/libsegjoin.so /opt/mgx/segjoin/target/release/
 COPY --from=rust /src/kfpfam/target/release/filter /usr/local/bin/kfpfam-filter
 COPY --from=rust /src/shardfa/target/release/shardfa /usr/local/bin/shardfa
+# MMseqs2 for the piece clustering (phase4/pieces.py): the release's static build with 64-bit sequence ids, since the
+# full run's 6.3e9 pieces pass the default build's 4.3e9
+ARG MMSEQS=20-ae60e
+ADD https://github.com/soedinglab/MMseqs2/releases/download/${MMSEQS}/mmseqs-linux-avx2-64bit.tar.gz /tmp/mmseqs.tgz
+RUN tar xzf /tmp/mmseqs.tgz -C /opt && ln -s /opt/mmseqs/bin/mmseqs /usr/local/bin/mmseqs && rm /tmp/mmseqs.tgz
 ENV KFPFAM_FILTER=/usr/local/bin/kfpfam-filter \
     SHARDFA=/usr/local/bin/shardfa \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -39,4 +44,5 @@ ENV KFPFAM_FILTER=/usr/local/bin/kfpfam-filter \
 # smoke test: libraries load, filter runs
 RUN python -c "import sys; sys.path[:0] = ['/opt/mgx/phase4', '/opt/mgx/segjoin']; import stages, segjoin; print('ok')" \
     && python /opt/mgx/explore/propose.py --selftest \
-    && test -x /usr/local/bin/kfpfam-filter && test -x /usr/local/bin/shardfa
+    && test -x /usr/local/bin/kfpfam-filter && test -x /usr/local/bin/shardfa \
+    && mmseqs version && python /opt/mgx/phase4/pieces.py --selftest

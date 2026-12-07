@@ -6,8 +6,8 @@ One directory per run of `nextflow/weefams.nf` (method: `docs/weefams.md`). Ever
 <base>/weefams/                               the repository (only nextflow/ is used: the code is in the image)
 <base>/weefams_runs/weefams/                  a copy of this directory
     site.config  common.sh                    shared by every run
-    weefams_0.15_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
-    weefams_0.15.sif                  built by 00-container
+    weefams_0.16_amd64.tar            copied from the laptop's data/container/ (container/build.sh)
+    weefams_0.16.sif                  built by 00-container
     inputs/test-1m/                           sub1m.one.faa and c30_cluster.tsv (from the laptop's data/scale/cl/)
     <run>/run.sh                              results/, work/ and the head job's log land here
 ```
@@ -67,6 +67,19 @@ Weefams in rungs (`ladder/run.sh`; plan: `docs/weefams-hpc-plan.md`). Each rung:
   once (PCLUSTERS, one task).
   The search is the bulk, as before; later rungs search fewer proteins with more, smaller profiles.
 - **Laptop test** (1 M representatives, `25` then `10`): see `docs/progress.md`.
+
+## pieces
+
+Clustering of 100-residue pieces of the MGnify90 representatives to 30% and below (`phase4/pieces.py`; plan, costs and
+steps: `docs/weefams-pieces-hpc.md`). One job per hash fraction `FRAC`, each recording every stage's wall, CPU, peak
+memory and disk, so that `pieces.py scale f*/` can extrapolate to the full 6.3 × 10⁹ pieces:
+
+```bash
+cd weefams/pieces && RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv FRAC=0.00390625 sbatch --mem=128G run.sh
+```
+
+Outputs per fraction in `f<FRAC>/`: `stages.tsv`, `summary.json`, and `clusters.tsv.gz` (representative, member;
+members `MGYP…_<start>`), which is a ready `CLUSTERS` for a ladder over pieces.
 
 ## subset
 
