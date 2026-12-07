@@ -49,20 +49,25 @@ Laptop runs of the whole ladder on nested fractions of the first 1 M representat
 
 ## What the pilot records
 
-`hpc/weefams/pieces/run.sh` runs `pieces.py ladder` for one fraction in one job. In order, the job:
-1. **chop:** one DuckDB pass reads `mgy_protein_sequences.parquet` and keeps the members of the 30% table, which are
-   the MGnify90 representatives, whose `hash(protein_id)` < f.
-2. **createdb.**
-3. **rung 0:** Linclust at 50%.
-4. **rung 1:** `cluster` at 30%.
-5. **rungs 2 and 3:** the profile rounds (`search` at E ≤ 10⁻³, then `clust`).
-6. **compose:** each piece's final cluster.
+`hpc/weefams/pieces/run.sh` runs `pieces.py ladder` for one fraction in one job. It is the design of "Disk" below,
+with the peak under 1 TB at full scale. In order, the job:
+1. **chop:** one DuckDB pass reads `mgy_protein_sequences.parquet`, keeps the members of the 30% table (the MGnify90
+   representatives) whose `hash(protein_id)` < f, and writes the pieces as `SHARDS` gzip FASTA files, by
+   `hash(protein_id * 2 + 1)`.
+2. **Per shard,** one at a time:
+   - createdb (`--compressed 1`, ids offset so the shards' keys don't clash);
+   - Linclust at 50%, then its consensus representatives (align, result2profile, profile2consensus);
+   - the shard's pieces DB is deleted, keeping its headers;
+   - `cluster` at 30% (`-s 4`) over the consensus.
+3. **Profile rounds** (`ROUNDS`, 2), over all shards together:
+   - **plan:** the round's clusters, ranked by the pieces they hold; queries are those with ≥ 2 pieces, in chunks of
+     `CHUNK` profiles;
+   - per chunk: the targets' consensus, the queries' profiles, `search` (E ≤ 10⁻³, `MAXSEQS` hits), and each
+     target's `TOPK` best-ranked queries; the chunk's files are then deleted;
+   - **resolve:** the greedy cover in rank order gives the round's clusters.
+4. **compose:** each piece's final cluster.
 
-Between rungs, `align`, `result2profile` and `profile2consensus` make the next rung's consensus representatives.
-Intermediate databases are deleted as soon as nothing later reads them, so the disk peak is what a full run would
-hold.
-
-**Per stage,** in `f<FRAC>/stages.tsv`:
+**Per stage,** in `f<FRAC>/stages.tsv`, one line a stage, named `kind@where` (`linclust@s3`, `search@r1q0.2`):
 - wall seconds;
 - CPU seconds (user + system, the child and its descendants);
 - peak RSS;
@@ -70,7 +75,8 @@ hold.
 
 **Per fraction,** in `f<FRAC>/summary.json`:
 - pieces and proteins;
-- each rung's input and clusters;
+- each level's input and clusters, per shard for the sequence rungs (`linclust50@s0`, `cluster30@s0`, …), then
+  `round1`, `round2`;
 - the final clusters: singletons, ≥ 5, ≥ 25, ≥ 100, the largest.
 
 **Outputs:**
@@ -79,9 +85,10 @@ hold.
   b503b8f: `profile-clusters` reads such a member as a 100-residue piece of that protein).
 - `f<FRAC>/final.parquet` holds the same as (piece, cluster).
 
-**Across fractions,** `pieces.py scale f*/` fits log cost against log pieces for each stage. It extrapolates to
-6.3 × 10⁹ pieces: CPU-h, wall (at the pilot's parallel efficiency), peak RSS and peak disk, with each stage's
-exponent.
+**Across fractions,** `pieces.py scale f*/` sums each stage kind (all shards, all chunks), fits log cost against
+log pieces, and extrapolates to 6.3 × 10⁹ pieces: CPU-h, wall (at the pilot's parallel efficiency), peak RSS and
+peak disk, with each kind's exponent. `pieces.py modules f*/` splits each kind's time by MMseqs2 module
+(kmermatcher, align2clust, prefilter, align, …), for the GPU question.
 
 ## Pilot plan and cost
 
@@ -139,17 +146,450 @@ an informed guess until B. B will narrow it to a factor of about 2.
   checked on the pfam subset (`explore/piece_ladder.py`) before relying on it.
 - **Restarts:** the pilot resumes by stage. A multi-day full run needs the sharded searches to resume by chunk.
 
+## Disk: where it goes, and a design under 1 TB (`explore/piece_disk.py`, 2026-12-07)
+
+The pfam subset at 400k proteins (1.51 M pieces), measured per stage. Scaled linearly to 6.3 × 10⁹ pieces, except
+where noted:
+
+| item | GB at 1.5 M pieces | bytes per piece | at full scale |
+| --- | ---: | ---: | ---: |
+| pieces DB (`--compressed 1`) | 0.25 (0.15) | 166 (100) | 1.0 TB (0.6) |
+| headers (names) | 0.05 | 32 | 0.2 TB |
+| Linclust temporary files (`--compressed 1`) | 0.54 (0.35) | 360 (230) | 2.3 TB (1.5) |
+| rung-0 profiles, for the consensus (compressed) | 1.12 | 740 | 4.7 TB (2.6) |
+| 30% `cluster` temporary files (compression ~no help) | 0.34 | 670 per input sequence | 1.4–2.1 TB |
+| 30% clusters' profiles (compressed) | 0.52 (0.29) | 340 | 2.2 TB (1.2) |
+| profile search temporary files, two rounds | 0.46 | grows faster than linear | most of the 300 TB |
+| consensus representatives after 50% / 30% | 0.055 / 0.025 | 36 / 17 | 0.2–0.5 / 0.1–0.2 TB |
+
+- **The 300 TB is the profile search's prefilter output.** Each profile keeps up to 1,000 candidates (`--max-seqs`),
+  so it grows with hits. The final result database is a tenth of it. Lowering the cap halves it (`m100`), and
+  `--compressed 1` divides it by about 2.3. Neither changes how it grows.
+- **Everything else is linear but large.** Profiles are about 23 bytes a column against 1 byte a residue. Linclust's
+  k-mer candidate lists (`pref`) and `cluster`'s per-step prefilter and alignment databases are each hundreds of bytes
+  a piece. Fewer k-mers per piece shrink Linclust's files only a little: 0.54, 0.37 and 0.29 GB at 21, 10 and 5 k-mers.
+  They also lose reduction: 499 k, 538 k and 577 k clusters.
+
+### A profile round whose disk is O(pieces): chunked search, top-k candidates, greedy cover
+
+`topk` searches the profiles in chunks.
+- Of each chunk's hits, only each target's k (4) best-ranked queries are kept, ranked by the pieces their cluster
+  holds.
+- The chunk's results and temporary files are then deleted. Disk holds one chunk's hits, plus k numbers a target.
+- The clusters come from a greedy cover in rank order:
+  - a query is a centre unless a better-ranked centre hit it;
+  - a target joins its best-ranked centre.
+  
+  This is MMseqs2's set cover with a fixed order (cluster size) instead of a dynamic one.
+
+`topk_ns` searches only the profiles of clusters with ≥ 2 pieces; singletons are still targets.
+
+| variant (two rounds, 400k) | clusters | together | reach m5 | pure m5 | rounds' CPU s | search temporary files |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| base (`--max-seqs 1000`, `clust`) | 176,506 | 0.034 | 0.929 | 0.811 | 686 | 0.457 GB |
+| `--max-seqs 100` | 177,108 | 0.032 | 0.928 | 0.812 | 585 | 0.247 GB |
+| `--compressed 1` | 176,506 | 0.034 | 0.929 | 0.811 | 703 | 0.198 GB |
+| topk, 8 chunks | 183,812 | 0.072 | 0.922 | 0.812 | 754 | 0.057 GB |
+| **topk_ns, 8 chunks** | 185,911 | **0.072** | 0.922 | 0.812 | **399** | **0.029 GB** |
+
+- **The fixed-order cover joins twice as well:** together 0.072 against 0.034. Reach is 0.7 points lower, and purity
+  is the same. Set cover picks first the profiles that hit most. Those are often broad and pull a few pieces each
+  from many regions, so they leave copies of one region apart. Ranking by cluster size keeps the round's best-built
+  clusters as centres.
+- **Singletons' profiles add nothing.** A singleton's profile is its sequence, which the singleton's target already
+  covers. Leaving them out of the queries halves the rounds' CPU, with the same clusters to within 1%.
+- **The 100k sample agrees:** together 0.074 against 0.040, and rounds' CPU 115 s against 192 s.
+
+### Shards for the sequence rungs
+
+Linclust 50% and `cluster` 30% are the stages whose files scale with the whole input. Run one protein-hash shard at
+a time, and their temporary files are 1/P of it. The profile rounds stay global, so they still join across shards.
+
+400k, 4 shards for rungs 0 and 1, then the two rounds globally:
+
+| | 30% clusters | final clusters | together | reach m5 | pure m5 | CPU s (all) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| unsharded, topk_ns | 237,520 | 185,911 | 0.072 | 0.922 | 0.812 | 1,045 |
+| 4 shards, topk_ns | 368,551 | 208,983 | 0.077 | 0.916 | 0.810 | 1,354 |
+| unsharded, base | 237,520 | 176,506 | 0.034 | 0.929 | 0.811 | 1,332 |
+
+- **Sharding at 4 costs 30% more CPU and 12% more final clusters, at the same quality.** Each shard is a quarter of
+  the density, so the sequence rungs collapse less, and the rounds then have more clusters to search.
+- **At full scale a shard of 8 is still 8 times as dense as the pilot's 1/64,** so the loss should be smaller. The
+  pilot can measure it directly.
+
+### Projected peak at 6.3 × 10⁹ pieces
+
+| design | peak | where |
+| --- | ---: | --- |
+| as committed (pilot 565f6d0) | 10–300 TB | profile searches; then rung-0 profiles (5 TB) |
+| topk_ns rounds, profiles made per chunk, everything compressed | ~3.5 TB | Linclust over all pieces (in0 0.6 + headers 0.2 + temporary files 1.5 + gz FASTA 0.4 TB), then the 30% `cluster` (~2.7 TB) |
+| that, with rung 0 in 8 shards and rung 1 global | ~2.7 TB | the 30% `cluster` over all rung-0 consensus |
+| that, with rungs 0 and 1 in 8 shards | ~0.9 TB | the first shard: gz FASTA of all shards (0.4), headers (0.2), the shard's pieces DB and Linclust files (0.26) |
+| that, with 16 shards and chopping per shard | ~0.6 TB | headers and consensus representatives (the floor) |
+
+**What the redesign needs in `phase4/pieces.py`:**
+- Chop into P gzip FASTA shards.
+- Per shard:
+  - createdb with `--compressed 1`;
+  - Linclust, with compressed temporary files;
+  - the consensus, made from that shard's profiles and then deleted;
+  - `cluster` at 30%;
+  - delete the shard's pieces DB, keeping its headers, which the consensus names link to.
+- The profile rounds as topk_ns over chunks:
+  - each chunk's profiles are built (align, result2profile), searched against the concatenated consensus, reduced to
+    k candidates a target, and deleted;
+  - then the cover is computed in rank order with numpy (k × 4 bytes a target: about 20 GB at full scale);
+  - the next round's consensus is made chunk by chunk too.
+- The pilot should then measure this design, with a sharded and an unsharded run at one fraction to price the shards.
+
+## GPUs (2026-12-07)
+
+The question is whether GPUs (Turing or newer; the P100 is out, see below) can speed up the clustering: Linclust at
+50% and `cluster` at 30%. The weefams SEARCH comes after it.
+
+### What MMseqs2 can run on a GPU
+
+As of release 20-ae60e:
+- **Only `search`.** "Clustering does not support GPUs yet" (MMseqs2 wiki). `linclust`, `cluster`, `align` after a
+  k-mer prefilter, `result2profile` and the rest run on the CPU.
+- **The GPU search is exhaustive.** `--gpu 1` replaces the k-mer prefilter with a gapless filter over every query
+  against every target residue, always at full sensitivity: `-s` doesn't apply. The target DB must be padded
+  (`makepaddedseqdb`, or `createdb --gpu 1`).
+- **Throughput:** about 11–13.5 TCUPS (10¹² cell updates a second) on one L40S or H100, and about 1.6× slower on an
+  A100 (Kallenborn et al., Nature Methods 2025).
+- **Hardware:** Turing (sm_75) and newer. Ampere or newer for full speed. Volta and Pascal (P100) aren't supported.
+  The prebuilt `mmseqs-linux-gpu` covers sm_75–sm_90 (`-cuda13` adds Blackwell). It needs glibc ≥ 2.29 and NVIDIA
+  driver ≥ 525.60.13, but no CUDA toolkit.
+- **The GPU build has 32-bit sequence ids.** It can't hold more than 4.3 × 10⁹ entries, so it can't hold the pieces
+  as one database. A build with both `-DENABLE_CUDA=1` and `-DMMSEQS_INT64_IDS=1` from source is untested.
+
+### Why the GPU search doesn't fit the clustering
+
+An exhaustive search costs query residues × target residues. The clustering's searches are all-against-all over
+10⁹–10¹⁰ pieces, where a k-mer prefilter does 10⁴–10⁵ times less work:
+
+| step at full scale (6.3 × 10⁹ pieces) | cells (query × target residues) | at 10 TCUPS | CPU, k-mer prefilter (planning) |
+| --- | ---: | ---: | ---: |
+| 30% rung, 8 shards of ~4.7 × 10⁸ consensus pieces each | 8 × (4.7 × 10¹⁰)² ≈ 1.8 × 10²² | ~5 × 10⁵ GPU-h | ~1–2 × 10³ CPU-h |
+| a profile round: ~6 × 10⁸ profiles × 100 columns against ~1.3 × 10¹¹ target residues | ~8 × 10²¹ | ~2 × 10⁵ GPU-h | ~1 × 10⁴ CPU-h |
+| Linclust 50% | no GPU path (k-mer hashing and sorting, memory-bound) | | ~600 CPU-h |
+
+- **No:** with MMseqs2 as it is, GPUs can't speed up Linclust or the 30% rung, and the exhaustive search is the
+  wrong shape for the profile rounds. The profile and target counts are rough, but the gap is four or five orders
+  of magnitude.
+
+### Where a GPU would help in the clustering: scoring the k-mer candidates (custom code)
+
+After the CPU k-mer prefilter, every candidate pair is two 100-residue pieces at an offset of at most 45. That is
+ideal GPU work: fixed size, a narrow band, no traceback.
+
+The same pieces-optimised filter, `docs/weefams-pieces.md`:
+- the ungapped score on the k-mer's diagonal;
+- then a banded global score, about 100 × 91 cells.
+
+**What it would take over:** the alignment part of each stage.
+
+| stage (pfam subset, 1/50) | prefilter or k-mer matching | alignment | other |
+| --- | ---: | ---: | ---: |
+| Linclust 50% | kmermatcher 60% | align2clust 40% | |
+| `cluster` 30% | prefilter 45%, kmermatcher 15% | align 25%, align2clust 10% | clust 5% |
+| profile-round `search` | prefilter 70% | align 30% | |
+
+(`pieces.py modules` gives this per stage from `stages.log`. The pilot will give it at scale, on x86.)
+
+**The size of it:**
+- The 30% rung scores about 50 candidates a consensus piece: ~2 × 10¹¹ pairs × ~9 × 10³ cells ≈ 2 × 10¹⁵ cells.
+  That is under an hour on one GPU, even at a tenth of the gapless rate (banded, gapped).
+- The profile rounds score at most `--max-seqs` 1,000 candidates a profile: ~6 × 10¹¹ pairs, ~5 × 10¹⁵ cells. That
+  is a few GPU-h.
+- **Saving:** the alignment share of each stage, about 30–50%. Amdahl caps each stage at 1.4–2×, because the
+  k-mer step stays on the CPU. Over the whole run that is roughly 1.4×, most of it from the profile rounds.
+- **Cost:** custom code, the candidate generation and the scorer, written against MMseqs2's result format or
+  replacing it.
+
+**Before writing it,** the CPU side of the same pieces-optimised tool is the larger gain:
+- 2.3–3.2× on the sequence stages, from seeds that only look at the band, and no gapped local alignment;
+- no hardware constraint.
+
+The GPU scorer is a later step for that tool, worth it only if the pilot's `modules` breakdown shows alignment
+dominating at scale.
+
+### Can Linclust be the skeleton for the 30% rung? (2026-12-07)
+
+The pieces-optimised tool has not been built: only its seed rules were measured, and `pieces.py` runs MMseqs2.
+
+Linclust is the natural skeleton for a GPU version:
+- It groups pieces by shared k-mers on the CPU, in linear time.
+- Its `align2clust` step compares each piece with its group's centre, on a known diagonal. For 100-residue pieces
+  that is the fixed-size, narrow-band work a GPU does well.
+
+The open question was whether Linclust's grouping reaches 30% identity. The test used the 400k pfam sample:
+1,509,545 pieces, clustered first by Linclust 50% with consensus representatives (499,228 clusters). Each variant
+then made the 30% rung at the same coverage; each line is scored with Pfam, like the tables in
+`docs/weefams-pieces.md`.
+
+| 30% rung | clusters | together | reach m5 | pure m5 | CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cluster` -s 4 (now) | 237,534 | 0.010 | 0.883 | 0.821 | 232 |
+| `linclust`, 21 letters (default) | 376,908 | 0.005 | 0.761 | 0.826 | 62 |
+| `linclust`, 13 letters, k 7, 50 k-mers | 257,989 | 0.011 | 0.865 | 0.823 | 599 |
+| `linclust`, 10 letters, k 6, 80 k-mers | 294,586 | 0.017 | 0.839 | 0.821 | 832 |
+| `linclust`, 10 letters, k 5, 100 k-mers | 362,041 | 0.015 | 0.783 | 0.822 | 748 |
+
+The 13-letter options in full: `--alph-size aa:13,nucl:5 -k 7 --kmer-per-seq 50`. Give both parts of
+`--alph-size`: `aa:13` alone is read as alphabet size 0, and kmermatcher then ran for over 30 minutes without
+finishing.
+
+**Findings:**
+- **Default Linclust misses much of the 30% clustering:** 59% more clusters and 12 points less reach.
+- **The 13-letter alphabet nearly closes the gap:** 9% more clusters, 2 points less reach, the same purity.
+- **Fewer letters is worse.** More k-mers make larger groups, but each piece is compared only with its group's
+  centre, and at 30% identity more of those comparisons fail.
+- **On the CPU, the 13-letter Linclust costs 2.6× `cluster`.** Wall time: `align2clust` 47 s (80%), kmermatcher
+  11 s.
+
+**With the centre comparisons on a GPU:**
+- The 30% rung would cost roughly 130 CPU-s for the k-mer step, against 232 for `cluster`, plus seconds of GPU.
+- The Linclust 50% rung's `align2clust` (40%) would move to the GPU too.
+- Over the projected 2,232 CPU-h (local fit, `pieces.py scale` at 0.02–0.32), that saves about 500 CPU-h:
+  - Linclust 50%: about 300 of 751 CPU-h;
+  - the 30% rung: about 200 of 457.
+- Overall that is about 1.3×. Search (900 CPU-h) is untouched.
+
+**Since then:**
+- SEARCH goes to CPU nodes; the GPU effort is the clustering.
+- The CPU reference is built, as array code that runs on a GPU unchanged: see "A clusterer of our own for the GPU"
+  below.
+
+### One A100 against one 64-core node, per single-node job (2026-12-07)
+
+**Why a GPU can be worth many cores:**
+
+| | one A100 | one 64-core x86 node (AVX2) |
+| --- | ---: | ---: |
+| lanes | 6,912 at 1.4 GHz | 64 × 2 × 16 int16 = 2,048 at ~2.5–3 GHz |
+| memory bandwidth | 1.6–2 TB/s | 0.2–0.4 TB/s |
+| gapless profile scoring (MMseqs2-GPU) | ~7–8 TCUPS (1.6× under an L40S or H100) | k-mer prefilter instead: no like-for-like rate |
+| banded gapped scoring of known pairs, assumed | ~1 TCUPS (0.5–2) | ~0.05–0.1 TCUPS (MMseqs2's aligner) |
+
+The lanes and bandwidth pay where the work is dense arithmetic on candidates already known: scoring a piece
+against its group's centre, sorting k-mer tuples. They don't pay where a k-mer index already skips most of the
+work: exhaustive scoring then does 10³–10⁵ times more cells.
+
+**The jobs at full scale,** 8 shards of ~7.9 × 10⁸ pieces:
+- CPU figures are the real-sample run (below) at 2.97 M pieces, scaled to a shard, × 1.5 for HPC cores, at 80%
+  parallel efficiency.
+- The A100 job has a quarter of a 4-GPU node's host CPUs: 16 cores.
+
+| single-node job | CPU-h | 64-core node | one A100 + 16 cores, MMseqs2 as it is | one A100, custom kernels |
+| --- | ---: | ---: | ---: | ---: |
+| Linclust 50%, one shard | ~38 | ~0.75 h | no GPU path: ~3 h on the 16 cores | ~2 h with the k-mer step on the 16 cores, centre scoring ~3 min; < 0.3 h with the k-mer sort on the GPU too |
+| consensus representatives (align, result2profile), one shard | ~51 | ~1 h | no GPU path: ~4 h | < 0.3 h (alignment to the centre and column counts) |
+| 30% rung, `cluster` -s 4, one shard | 180–2,000 (the prefilter's quadratic part, below) | 3.5–40 h | exhaustive `--gpu 1`: ~10⁵ GPU-h | |
+| 30% rung, 13-letter Linclust, one shard | ~370 (linear) | ~7 h | no GPU path: ~29 h | ~6 h with the k-mer step on the 16 cores, centre scoring ~6 min; < 1 h with the k-mer sort on the GPU |
+| profile round, one chunk of 2 M profiles against ~2.5 × 10⁹ targets, `-s 5.7` | ~1,200 | ~24 h | exhaustive `--gpu 1`: ~1,900 GPU-h | |
+
+- **Where a GPU wins, it wins by 10–50×,** but only with custom code: centre scoring and profile column counts
+  drop from hours to minutes.
+- **The k-mer step then decides the job.** On a GPU node's few host cores it is slower than on a 64-core node, so
+  the k-mer sort has to move to the GPU too, as radix sorts of hash ranges. A shard's tuples are 0.3–0.6 TB, so
+  this is PCIe-bound, minutes rather than hours.
+- **MMseqs2's own GPU path loses on every clustering job,** by 80× to 10⁴×: it scores everything.
+- **The profile-round search is the job that matters,** and neither the GPU nor more cores fix it. At full scale
+  its prefilter, not its alignment, is the cost; see "The profile rounds' search grows quadratically" in the plan.
+
+### A clusterer of our own for the GPU (`explore/gpuclust.py`, 2026-12-07)
+
+A Linclust-shaped clusterer written as whole-array operations: numpy on the Mac, CuPy on a GPU, the same code. It
+runs on any CUDA GPU CuPy supports, the P100 included (MMseqs2-GPU's Turing limit doesn't apply).
+1. **Seeds:** the m lowest-hash k-mers of each piece (optionally in the 13-letter alphabet), sorted by hash.
+2. **Edges:** in each group of equal k-mers, every member is linked to the group's centre (the longest piece) and to
+   its next 3 members (MMseqs2 20's `--num-adjacency 3`), on the shared k-mer's diagonal.
+3. **Scoring:** every edge ungapped on its diagonal (BLOSUM62). It passes if its best segment or the whole overlap
+   has identity ≥ the threshold and covers ≥ 0.6 of both pieces. At 30% the edges that fail but score ≥ 50 ungapped
+   get a banded local alignment, ±8 around the diagonal, with affine gaps (11 + 1 per residue).
+4. **Cover:** greedy, nodes ranked by degree. Then a second round over the centres with new hash seeds, as
+   Linclust's second k-mer pass over its representatives.
+
+**Against MMseqs2,** on the same 400k pfam sample as the table above (1,509,545 pieces; reach and purity as there).
+CPU s for gpuclust is one thread of numpy on the Mac:
+
+| rung | clusters | together | reach m5 | pure m5 | CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MMseqs2 Linclust 50% | 499,228 | 0.003 | 0.642 | 0.838 | |
+| gpuclust 50%, k 8, m 20 | 554,674 | 0.002 | 0.598 | 0.831 | 56 |
+| gpuclust 50%, k 6, m 40 | 476,589 | 0.003 | 0.673 | 0.830 | 361 |
+| 30% rung on Linclust's 50% consensus: MMseqs2 `cluster -s 4` | 237,534 | 0.010 | 0.883 | 0.821 | 232 (12 threads) |
+| MMseqs2 Linclust 30%, 13 letters, k 7, 50 k-mers | 257,989 | 0.011 | 0.865 | 0.823 | 599 (12 threads) |
+| gpuclust 30%, 13 letters, k 7, m 50, ungapped only | 311,903 | 0.012 | 0.814 | 0.820 | 255 |
+| **gpuclust 30%, 13 letters, k 7, m 50, banded ±8** | **243,557** | **0.015** | **0.874** | **0.819** | 472 |
+| gpuclust 30%, 13 letters, k 6, m 40, banded ±8 | 272,118 | 0.015 | 0.850 | 0.819 | 468 |
+
+The two gpuclust settings to use (in the script's docstring), both with `--adj 3 --rounds 2`:
+- 50%: `--id 0.5 -k 6 -m 40`;
+- 30%: `--id 0.3 --alph 13 -k 7 -m 50 --band 8 --gmin 50`.
+
+**What made the difference:**
+- **Seeding:**
+  - With links to the centre only, it found 24% of Linclust's (member, representative) pairs.
+  - The in-group adjacency links, a second round, and shorter k at 50% closed that.
+  - At 30% shorter k makes it worse: big groups, few useful links.
+- **Gaps at 30%:**
+  - 89% of Linclust 50%'s pairs pass an ungapped test on some diagonal, but only 55% of `cluster -s 4`'s pairs do.
+    With the ±8 band, 73% pass. Most of the rest are transitive: the cascade assigns a member to a representative
+    it never aligned with.
+  - Passing pairs score ≥ 69 ungapped (5th percentile), so the gate at 50 sends 3 M of the edges to the banded
+    alignment.
+- **Result:** at 30% it sits between `cluster -s 4` and 13-letter Linclust (reach 0.874; 0.883 and 0.865), at the
+  same purity within 0.004. Every step is linear in the pieces: there is no prefilter to grow quadratically.
+
+**Where the time goes:**
+- At 30%, 90% of the 472 s is scoring, mostly the 3 M banded alignments (~1,700 cells each, ~5 × 10⁹ cells).
+- At 50%, 70% is scoring and 28% the k-mers and their sort.
+- Both are dense arithmetic over fixed-size arrays: the work a GPU does at 10–100× a CPU core. The GPU times are
+  still to be measured (Steps, 7).
+
+**Even on CPUs it is linear.** Per full shard (7.9 × 10⁸ pieces, × 1.5 for HPC cores, one numpy thread per
+hash-range bucket):
+- 50%: ~80 CPU-h, against Linclust's ~38;
+- 30%: ~290 CPU-h, against 180–2,000 for `cluster` and ~370 for 13-letter Linclust.
+
+So it is also the CPU fallback for the 30% rung.
+
+### GPU 30% clusters for all of MGnify: what's still to do
+
+Per task, where each should run:
+
+| task | where | why |
+| --- | --- | --- |
+| chop into pieces (DuckDB) | CPU | IO-bound, one pass |
+| 50% rung | GPU (gpuclust), or MMseqs2 Linclust on CPU | Linclust is already cheap (~38 CPU-h a shard); move it once the 30% rung works on the GPU |
+| consensus representatives (`align`, `result2profile`, `profile2consensus`) | CPU, on the GPU node's cores | linear, ~51 CPU-h a shard; or drop it (item 5) |
+| 30% rung, per shard | GPU (gpuclust) | the only step that grows quadratically in MMseqs2 |
+| cross-shard join of the 30% representatives | GPU (gpuclust) | the same code |
+| names, `clusters.tsv.gz` (DuckDB) | CPU | IO-bound |
+
+**The work, in order:**
+1. **Benchmark on an HPC GPU** (Steps, 7): seconds per stage, device memory, and a check that the cluster counts
+   match the Mac's. This shows whether CuPy's many small kernels are fast enough.
+2. **Fuse the alignment kernels if launches dominate.** The banded alignment is about 40 small kernels per cell
+   column. One `cupy.RawKernel` per pair batch (a thread per pair, the band in registers) is the upgrade; the numpy
+   code is its test oracle.
+3. **Out-of-core by hash range** (the code holds everything on one device now):
+   - A shard's 30% input, about 7.4 × 10⁸ consensus pieces × 50 k-mers, is ~4 × 10¹⁰ k-mer rows, ~600 GB.
+   - Groups never cross hash ranges. So:
+     - one pass records each piece's m-th lowest hash (6 GB);
+     - then, per range, the k-mers are recomputed from the sequences in host RAM (74 GB), and those in range and
+       under the piece's cutoff are sorted, linked and scored on the GPU;
+     - only the passing edges are kept, a few per piece, ~10¹⁰ pairs in host RAM.
+   - The cover runs over those, chunked on the GPU or in numpy on the host. No temporary disk.
+   - The same split runs numpy buckets in parallel across a CPU node's cores, for the fallback.
+4. **Into `pieces.py`:**
+   - `--rung30 gpu` (and later `--rung50 gpu`) call gpuclust and write the same (representative, member) TSV, so
+     `level`, `compose` and the join are unchanged.
+   - For the consensus step, MMseqs2's `tsv2db` turns the 50% TSV back into a clustering DB.
+   - The image gains CuPy (`pip install "cupy-cuda12x[ctk]"`: the CUDA runtime as wheels, no toolkit); one image
+     then serves both kinds of job.
+   - The `pieces30` shard job asks for one GPU and the node's cores; the join likewise.
+5. **Try dropping the consensus.** Running the 30% rung on the 50% centres would put every heavy step on the GPU.
+   Test it on the pfam sample first: the consensus may be what lifts reach.
+6. **Validate at a pilot fraction:**
+   - Run `pieces30` at the same `FRAC` with `RUNG30=cluster` and with `RUNG30=gpu`.
+   - Compare the costs from `stages*.tsv`.
+   - Check quality on the pfam subset, where Pfam scores it.
+7. **Close the last 0.9 points of reach, if it matters,** with a second hash pass at 30% (`--passes 2`) or a wider
+   band.
+
+**Rough full-scale estimate, to be replaced by item 1's numbers:**
+- Per shard, the 30% rung is:
+  - ~4 × 10¹⁰ k-mer rows to sort (GPU radix sort at ~10⁹ keys/s: under a minute of sorting);
+  - ~1.2 × 10¹³ alignment cells (seconds to minutes at 0.1–1 TCUPS);
+  - host-to-device traffic of a few TB over the hash ranges (minutes).
+- So under an hour a shard on one A100, against 3.5–40 h on a 64-core node for `cluster -s 4`.
+- The whole 30% clustering, 8 shards and the join, is roughly a GPU-day, plus the CPU consensus (~400 CPU-h).
+
+### SEARCH (later): where the GPU search does fit
+
+The weefams SEARCH has the shape GPU search is built for: few queries, a huge target.
+- About 10⁵ initial profiles × ~150 columns × ~1.7 × 10¹¹ residues (1.66 × 10⁹ representatives) ≈ 2.5 × 10¹⁸ cells.
+  At 10 TCUPS that is about 70 GPU-h, or about 9 h on eight GPUs.
+- That is against about 1.7 × 10³ CPU-h for kfpfam then HMMER now, and the exhaustive search has full sensitivity.
+- The profiles would come from the initial profiles' MSAs (`msa2profile`), with HMMER kept for the final scores and
+  cuts.
+- This needs its own trial: recall against kfpfam r999's candidates, and the 32-bit-id limit on the target count.
+  It's for after the clustering.
+
+### Developing for CUDA from Apple Silicon
+
+- **Keep the CPU path as the reference, and switch only the flag.**
+  - For MMseqs2, `--prefilter-mode 1` runs the same exhaustive gapless filter on the CPU (`ungappedprefilter`) that
+    `--gpu 1` runs on the GPU.
+  - Develop and test the workflow locally on small inputs with `--prefilter-mode 1`, then run `--gpu 1` on the HPC.
+    Only speed should change; compare the two outputs on a small set once on a GPU node.
+- **Apple GPU, for the code path only:** release 19 added an experimental Metal build of the gapless prefilter
+  (`-DENABLE_METAL=1`, built from source). It exercises the GPU code path on the Mac. Its timings say nothing about
+  CUDA.
+- **Images:** a GPU image variant needs no nvcc, only the prebuilt `mmseqs-linux-gpu` binary. Run it with
+  `apptainer exec --nv`, which binds the host driver. It builds on the Mac like the current image (amd64, buildx).
+- **Custom kernels (the candidate scorer):**
+  - Write them with a CPU implementation of the same function as the test oracle.
+  - nvcc compiles without a GPU, in a CUDA devel container (amd64 emulation is slow) or on the HPC.
+  - Run the test, CPU against GPU on random and real piece pairs, on a GPU node (`srun --gres=gpu:1 --pty`) before
+    any benchmark.
+  - A portable kernel language (for example CubeCL in Rust, with CUDA and Metal backends) would let the same kernel
+    run on the Mac. It is worth a look if the scorer is written in Rust like segjoin and kfpfam's filter.
+- **Benchmarks only on the HPC GPUs**, with the pilot's `stages.tsv`, so CPU and GPU stages are timed alike.
+
+## The 30% pipeline (`hpc/weefams/pieces30/`, 2026-12-07)
+
+The pieces clustered to 30%, for weefams, with no profile rounds. Their search grows quadratically, about
+1.6 × 10⁶ CPU-h at full scale. Run as `pieces.py ladder --rounds 0 --join`, in three chained Slurm jobs:
+1. **chop:** one DuckDB pass writes the pieces as `SHARDS` FASTA files, plus each shard's count.
+2. **shard** (an array task per shard):
+   - `createdb`, Linclust 50%, the consensus representatives;
+   - the 30% rung: `RUNG30=cluster` (`cluster -s 4`) or `RUNG30=linclust` (13-letter Linclust: linear, 2 points
+     less reach);
+   - later `RUNG30=gpu` (gpuclust, below).
+3. **final:**
+   - joins every shard's 30% representatives with 13-letter Linclust at 30%;
+   - writes `clusters.tsv.gz` (representative, member, the members `MGYP<12 digits>_<start>`). This is the weefams
+     `CLUSTERS` for pieces.
+
+The test used the pfam sample at a fraction of 0.08 (1.5 M pieces), on the laptop:
+
+| run | clusters | reach m5 | pure m5 | CPU s | peak GB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 shard | 234,396 | 0.880 | 0.809 | 1,038 | 1.66 |
+| 4 shards, no join | 368,796 | 0.787 | 0.821 | 1,047 | 0.66 |
+| 4 shards and the join (run as chop, shards 0–3, final) | 236,655 | 0.881 | 0.813 | 1,470 | 0.92 |
+| 1 shard and the join | 92,007 | 0.964 | 0.748 | 1,176 | 1.66 |
+
+- **The join restores what sharding loses:** 4 shards and the join match 1 shard.
+- **Joining an unsharded run over-merges** (purity 0.748), so `--join` is for sharded runs only.
+
+**Timings per job at full scale** (8 shards; the real-sample costs, × 1.5 for HPC cores):
+
+| job | CPU-h | wall on 64 cores | best on |
+| --- | ---: | ---: | --- |
+| chop | small | ~1–2 h on 32 cores | CPU |
+| Linclust 50%, per shard | ~38 | ~0.75 h | CPU (or GPU, gpuclust) |
+| consensus, per shard | ~51 | ~1 h | CPU |
+| 30% rung `cluster -s 4`, per shard | 180–2,000 | 3.5–40 h | GPU (gpuclust); CPU `RUNG30=linclust` meanwhile |
+| join (13-letter Linclust over ~8 × 2–3 × 10⁸ representatives) | ~600–1,000 | ~12–20 h | GPU (gpuclust) |
+
 ## Steps on the HPC
 
 Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs at `<base>/weefams_runs/weefams/`.
 
-1. **Image** (on the laptop, done: `data/container/weefams_0.16_amd64.tar`):
-   - Copy it to `<base>/weefams_runs/weefams/`.
+1. **Image** (on the laptop, done: `data/container/weefams_0.16_amd64.tar`, rebuilt 2026-12-07 with the sharded,
+   low-disk `pieces.py`; a run inside it on 20,000 real representatives finished end to end):
+   - Copy it to `<base>/weefams_runs/weefams/`. Step 2 rebuilds the `.sif` over any older 0.16 (`--force`).
    - Pull the repository there (branch `hpc-propose`).
    - Copy `hpc/weefams/pieces/` into the runs directory, and refresh `site.config`, `common.sh` and
      `00-container/run.sh`.
 2. **Build the .sif and smoke-test it:** `cd weefams/00-container && sbatch run.sh`. The log ends with MMseqs2's
-   version (`20.ae60e…`) and `pieces selftest ok`.
+   version (`ae60ef69…-64bit`) and `pieces selftest ok`.
 3. **Step A**, three jobs at once (set `RELEASE` and `CLUSTERS` as for `subset/`):
    ```bash
    cd weefams/pieces
@@ -173,6 +613,32 @@ Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs 
 6. **Decide C, the cap, and the full run's shape** from the `scale` table. Bring back each fraction's `stages.tsv`
    and `summary.json`; they are small. Each fraction's `clusters.tsv.gz` is a ready `CLUSTERS` for a weefams ladder
    at that fraction.
+
+7. **The 30% clusters** (`pieces30/`, no sbatch: it submits its three jobs):
+   ```bash
+   cd weefams/pieces30
+   RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv FRAC=0.00390625 OUT=f0.00390625 bash run.sh   # a trial
+   RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv bash run.sh                                     # full
+   ```
+   `RUNG30=linclust` makes the 30% rung linear on CPUs, if the trial's `cluster` stage grows too fast. A
+   `No datafile ... clu_step0` failure in `cluster` has passed on resubmission.
+8. **The GPU clusterer's benchmark** (`gpuclust/`; "A clusterer of our own for the GPU"):
+   - Once, in `<base>/weefams_runs/weefams/`:
+     - `apptainer pull cupy.sif docker://cupy/cupy:v13.6.0`;
+     - copy `pieces.faa` and `cons0.faa` from the laptop's `data/review/gpuclust/` to `inputs/gpuclust/`;
+     - copy `hpc/weefams/gpuclust/` from the repository.
+   - Then:
+     ```bash
+     cd weefams/gpuclust && sbatch run.sh                    # any GPU
+     sbatch --gres=gpu:a100:1 run.sh                          # a given type, as the site names it
+     IN=../pieces30/f0.00390625/... ARGS="--id 0.3 ..." sbatch run.sh   # an input of your own: the memory ceiling
+     ```
+   - The log gives:
+     - the GPU;
+     - the self-test;
+     - for each run, the clusters (the Mac's numpy gave 476,589 at 50% and 243,557 at 30%) and wall seconds per
+       stage.
+   - Bring the log back: it settles items 1–2 of "GPU 30% clusters for all of MGnify".
 
 **Resubmitting** a fraction resumes after its last finished stage. To rerun one from the start, delete its
 directory.

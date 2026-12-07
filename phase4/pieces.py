@@ -1,30 +1,42 @@
-"""Clustering of protein pieces to 30% and below, with a cost record per stage (docs/weefams-pieces-hpc.md).
+"""Clustering of protein pieces to 30% and below, in bounded disk, with a cost record per stage
+(docs/weefams-pieces-hpc.md).
 
-  pieces.py chop   --release R --clusters C --frac f --out D/pieces.faa [--piece 100 --step 50]
-  pieces.py ladder --release R --clusters C --frac f --dir D [--rungs 0.5,0.3,p,p] [--max-seqs 1000] [--threads n]
-                   [--mem-gb g]
+  pieces.py ladder --release R --clusters C --frac f --dir D [--shards 8] [--rounds 2] [--chunk-queries 2000000]
+                   [--top-k 4] [--max-seqs 1000] [--threads n] [--mem-gb g]
   pieces.py scale  DIR... [--full-pieces 6.3e9]
+  pieces.py modules DIR...
   pieces.py --selftest
 
-chop: the MGnify90 representatives (every member of C, the 30% table) whose hash(protein_id) is below f, read from
-R/mgy_protein_sequences.parquet, cut into pieces of --piece residues every --step (the last piece ends at the protein's
-end; shorter proteins are one piece), named MGYP<12 digits>_<start>. One DuckDB job. Hash fractions are nested: a
-fraction holds every smaller one, at the density the full data has over that fraction.
+ladder, in D:
+1. chop: the MGnify90 representatives (the members of C, the 30% table) whose hash(protein_id) is below f, from
+   R/mgy_protein_sequences.parquet, cut into pieces of --piece residues every --step (the last piece ends at the
+   protein's end; a shorter protein is one piece), named MGYP<12 digits>_<start>, written as one gzip FASTA per
+   protein-hash shard. Hash fractions are nested: a fraction holds every smaller one, at the full data's density over
+   that fraction.
+2. Per shard, one after another (each shard's MMseqs2 keys start where the last one's ended, so keys are global):
+   createdb (compressed), linclust at 50%, consensus representatives (align, result2profile, profile2consensus), then
+   cluster at 30% (-s 4) of those, and its consensus. The shard's pieces DB, profiles and temporary files are deleted
+   as soon as they are used: a shard's peak is 1/shards of the whole.
+3. --rounds profile rounds, over all shards. Each round's clusters (the 30% clusters, then the last round's) are
+   ranked by the pieces they hold, most first. Their consensus is built chunk by chunk and joined (the targets). Then
+   chunk by chunk, the profiles of clusters of >= 2 pieces (a singleton's profile is its own sequence, already a
+   target) are built, searched against the targets (E <= 1e-3, coverage 0.6 of both, --max-seqs), and reduced to each
+   target's --top-k best-ranked queries; the chunk's profiles and hits are then deleted. The round's clusters are a
+   greedy cover in rank order: a query is a centre unless a better-ranked centre hit it, a target joins its
+   best-ranked centre (it is its own centre if none of its candidates is one). Disk holds one chunk's hits and k
+   numbers a target, not every hit (docs/weefams-pieces-hpc.md, Disk).
+4. compose: each piece's final cluster: D/final.parquet (piece, cluster) and D/clusters.tsv.gz (representative, member,
+   sorted by representative: the pipeline's CLUSTERS, whose members MGYP<12 digits>_<start> are read as pieces of
+   --piece residues), and D/summary.json (pieces, proteins, clusters at each level, final cluster sizes).
+Every stage runs as a child process, recorded in D/stages.tsv as kind@where (linclust@s3, search@r1c12): wall s, CPU s
+(user + sys, descendants included), peak RSS, the directory's peak and final size (polled every 15 s). A resubmission
+skips the stages already recorded.
 
-ladder: chop, then the recommended ladder (docs/weefams-pieces.md): rungs >= --linclust run MMseqs2 linclust, lower
-identities run cluster -s 4, p is a profile round (the previous rung's profiles searched against its consensus
-representatives at E <= 1e-3, at most --max-seqs hits each, clustered by set cover). Coverage 0.6 of both. After each rung its clusters are written
-as D/rung<i>.tsv (representative, member) and, but for the last, the next rung's input is each cluster's consensus. Intermediate
-databases are deleted once no later stage reads them, so the disk peak is what a full run would hold.
-Every stage runs as a child process and is recorded in D/stages.tsv: wall s, CPU s (user + sys, children included),
-peak RSS, the directory's peak and final size (polled every 15 s). A resubmission skips the stages already recorded.
-Last, compose: each piece's final cluster (D/final.parquet: piece, cluster), the same as D/clusters.tsv.gz
-(representative, member, sorted by representative: the pipeline's CLUSTERS, whose members MGYP<12 digits>_<start> are
-read as pieces of --piece residues), and D/summary.json (pieces, proteins, clusters per rung, final cluster sizes).
+modules: wall time per MMseqs2 module inside each stage kind (prefilter against align in cluster and search: what a GPU
+or a custom aligner could take over).
 
-scale: fits log(cost) against log(pieces) per stage over the fractions' D/stages.tsv and extrapolates to
---full-pieces: CPU-h, wall h (at the largest fraction's CPU / wall, so on one node of the pilot's size), peak RSS,
-peak disk.
+scale: sums each stage kind per fraction, fits log(cost) against log(pieces), and extrapolates to --full-pieces: CPU-h,
+wall h (at that fraction's own CPU / wall), peak RSS and peak disk.
 """
 import argparse
 import json
@@ -37,6 +49,10 @@ from pathlib import Path
 
 PIECE, STEP = 100, 50
 COLS = ["stage", "wall_s", "cpu_s", "rss_gb", "disk_peak_gb", "disk_end_gb"]
+SHARD = "hash(protein_id * 2 + 1) % {n}"  # independent of the fraction's hash(protein_id)
+# Linclust at 30%: a 13-letter alphabet and 50 k-mers a sequence come within 2 points of cluster -s 4's reach, in linear
+# time (docs/weefams-pieces-hpc.md). Both parts of --alph-size: aa:13 alone is read as alphabet size 0.
+L13 = ["--alph-size", "aa:13,nucl:5", "-k", 7, "--kmer-per-seq", 50]
 
 
 def du(d):
@@ -50,50 +66,181 @@ def du(d):
     return n / 2**30
 
 
-def chop(a):
+def connect(d, threads, mem_gb):
     import duckdb
     con = duckdb.connect()
-    tmp = Path(a.out).parent / "duckdb_tmp"
-    con.execute(f"SET temp_directory = '{tmp}'")
-    if a.threads:
-        con.execute(f"SET threads = {a.threads}")
-    if a.mem_gb:
-        con.execute(f"SET memory_limit = '{int(a.mem_gb * 0.8)}GB'")
-    # hash < f * 2^64; f = 1 keeps all
+    con.execute(f"SET temp_directory = '{Path(d) / 'duckdb_tmp'}'")
+    con.execute(f"SET threads = {threads}")
+    if mem_gb:
+        con.execute(f"SET memory_limit = '{int(mem_gb * 0.8)}GB'")
+    return con
+
+
+def chop(a):
+    con = connect(a.dir, a.threads, a.mem_gb)
     cut = "" if a.frac >= 1 else f"WHERE hash(id) < CAST({a.frac!r} * 18446744073709551615 AS UBIGINT)"
-    con.execute(f"""
-        COPY (
-          WITH reps AS (SELECT DISTINCT id FROM (SELECT CAST(substr(m, 5) AS BIGINT) AS id
+    starts = f"list_distinct(list_append(range(0, greatest(L - {a.piece}, 0) + 1, {a.step}), greatest(L - {a.piece}, 0)))"
+    src = f"""WITH reps AS (SELECT DISTINCT id FROM (SELECT CAST(substr(m, 5) AS BIGINT) AS id
                         FROM read_csv('{a.clusters}', delim='\t', header=false, columns={{'r': 'VARCHAR', 'm': 'VARCHAR'}}))
                         {cut}),
-          s AS (SELECT protein_id, sequence, length(sequence) AS L
-                FROM read_parquet('{a.release}/mgy_protein_sequences.parquet') SEMI JOIN reps ON protein_id = reps.id),
-          p AS (SELECT protein_id, sequence,
-                       unnest(list_distinct(list_append(range(0, greatest(L - {a.piece}, 0) + 1, {a.step}),
-                                                        greatest(L - {a.piece}, 0)))) AS b FROM s)
-          SELECT '>' || printf('MGYP%012d', protein_id) || '_' || b, substr(sequence, b + 1, {a.piece}) FROM p
-        ) TO '{a.out}' (FORMAT csv, DELIMITER E'\n', HEADER false, QUOTE '', ESCAPE '')""")
-    shutil.rmtree(tmp, ignore_errors=True)
+          s AS (SELECT protein_id, sequence, length(sequence) AS L, {SHARD.format(n=a.shards)} AS shard
+                FROM read_parquet('{a.release}/mgy_protein_sequences.parquet') SEMI JOIN reps ON protein_id = reps.id)"""
+    con.execute(f"""
+        COPY (
+          {src},
+          p AS (SELECT protein_id, sequence, shard, unnest({starts}) AS b FROM s)
+          SELECT shard, '>' || printf('MGYP%012d', protein_id) || '_' || b, substr(sequence, b + 1, {a.piece}) FROM p
+        ) TO '{Path(a.dir) / 'fasta'}' (FORMAT csv, DELIMITER E'\n', HEADER false, QUOTE '', ESCAPE '',
+                                         PARTITION_BY (shard), COMPRESSION gzip, OVERWRITE_OR_IGNORE)""")
+    # each shard's pieces, so every shard's MMseqs2 keys (from offs[k]) are known before any shard runs
+    n = dict(con.execute(f"{src} SELECT shard, sum(len({starts})) FROM s GROUP BY shard").fetchall())
+    offs = [0]
+    for k in range(a.shards):
+        offs.append(offs[-1] + int(n.get(k, 0)))
+    (Path(a.dir) / "shards.json").write_text(json.dumps(offs))
+    shutil.rmtree(Path(a.dir) / "duckdb_tmp", ignore_errors=True)
+
+
+def level(a):
+    """A clustering DB as (rep, member) keys, applied to the owner table (piece -> current cluster), or starting it."""
+    d = Path(a.dir)
+    con = connect(d, a.threads, a.mem_gb)
+    rd = f"read_csv('{a.tsv}', delim='\t', header=false, columns={{'r': 'BIGINT', 'm': 'BIGINT'}})"
+    n, k = con.execute(f"SELECT count(*), count(DISTINCT r) FROM {rd}").fetchone()
+    out = Path(a.out)
+    if a.owner:  # pieces of a.owner move on to their cluster's representative here
+        con.execute(f"COPY (SELECT o.piece, l.r AS c FROM read_parquet('{a.owner}') o JOIN {rd} l ON o.c = l.m) "
+                    f"TO '{out}.tmp' (FORMAT parquet)")
+        for f in Path(a.owner).parent.glob(Path(a.owner).name):
+            f.unlink()
+    else:
+        con.execute(f"COPY (SELECT m AS piece, r AS c FROM {rd}) TO '{out}.tmp' (FORMAT parquet)")
+    os.replace(f"{out}.tmp", out)
+    with open(d / "levels.tsv", "a") as f:
+        f.write(f"{a.name}\t{n}\t{k}\n")
+    Path(a.tsv).unlink()
+    shutil.rmtree(d / "duckdb_tmp", ignore_errors=True)
+
+
+def plan(a):
+    """A round's clusters ranked by pieces held (nodes.parquet: key, rank, pieces), and its chunks' key files:
+    cons/src=<j>/chunk=<n>/ (every cluster) and query/... (clusters of >= 2 pieces). Sources: key ranges."""
+    r = Path(a.round_dir)
+    con = connect(r, a.threads, a.mem_gb)
+    bounds = json.loads(a.sources)  # [[lo, hi), ...]
+    src = " ".join(f"WHEN c >= {lo} AND c < {hi} THEN {j}" for j, (lo, hi) in enumerate(bounds))
+    con.execute(f"""CREATE TABLE nodes AS SELECT c AS key, count(*) AS pieces, CASE {src} END AS src,
+                    row_number() OVER (ORDER BY count(*) DESC, c) - 1 AS rank
+                    FROM read_parquet('{a.owner}') GROUP BY c""")
+    con.execute(f"COPY (SELECT key, rank, pieces FROM nodes) TO '{r / 'nodes.parquet'}' (FORMAT parquet)")
+    for kind, where, size in (("cons", "", a.chunk_queries * 4), ("query", "WHERE pieces >= 2", a.chunk_queries)):
+        con.execute(f"""COPY (SELECT key, src, (row_number() OVER (PARTITION BY src ORDER BY rank) - 1) // {size}
+                        AS chunk FROM nodes {where}) TO '{r / kind}' (FORMAT csv, HEADER false,
+                        PARTITION_BY (src, chunk), OVERWRITE_OR_IGNORE)""")
+    shutil.rmtree(r / "duckdb_tmp", ignore_errors=True)
+
+
+def reduce(a):
+    """A chunk's hits (query key, target key, ...) to each target's top-k best-ranked queries (cand_<n>.parquet)."""
+    r = Path(a.round_dir)
+    con = connect(r, a.threads, a.mem_gb)
+    con.execute(f"""COPY (
+        WITH h AS (SELECT q.rank AS qr, t.rank AS tr FROM (SELECT q, t FROM
+                       read_csv('{a.tsv}', delim='\t', header=false, names=['q', 't'])) x
+                   JOIN read_parquet('{r / 'nodes.parquet'}') q ON x.q = q.key
+                   JOIN read_parquet('{r / 'nodes.parquet'}') t ON x.t = t.key WHERE x.q <> x.t)
+        SELECT tr, unnest(min(qr, {a.top_k})) AS qr FROM h GROUP BY tr) TO '{a.out}' (FORMAT parquet)""")
+    Path(a.tsv).unlink()
+    shutil.rmtree(r / "duckdb_tmp", ignore_errors=True)
+
+
+def cover(cand):
+    """Greedy cover in rank order. cand: (N, k) ranks hitting each node (row = the node's rank; -1 none).
+    A node is a centre unless a better-ranked centre hit it; each node's centre: itself if a centre, else its
+    best-ranked centre candidate, else itself."""
+    import numpy as np
+    n = len(cand)
+    me = np.arange(n)[:, None]
+    better = np.where((cand >= 0) & (cand < me), cand, n)
+    state = np.where((better == n).all(1), 1, 0).astype(np.int8)  # 1 centre, 2 not, 0 undecided
+    while (state == 0).any():
+        s = np.append(state, 2)[better]
+        und = state == 0
+        state[und & (s == 1).any(1)] = 2
+        state[und & (s == 2).all(1) & (state == 0)] = 1
+    allc = np.where(cand >= 0, cand, n)
+    allc.sort(1)
+    isc = np.append(state, 2)[allc] == 1
+    first = np.where(isc.any(1), allc[me[:, 0], isc.argmax(1)], me[:, 0])
+    return np.where(state == 1, me[:, 0], first)
+
+
+def resolve(a):
+    """The round's cover: round.tsv (centre key, member key), centres first, sorted by centre key."""
+    import numpy as np
+    r = Path(a.round_dir)
+    con = connect(r, a.threads, a.mem_gb)
+    n = con.execute(f"SELECT count(*) FROM read_parquet('{r / 'nodes.parquet'}')").fetchone()[0]
+    cand = np.full((n, a.top_k), -1, np.int64)
+    if list(r.glob("cand_*.parquet")):
+        for i in range(a.top_k):  # ponytail: one pass per column; a C kernel if this shows in stages.tsv
+            col = con.execute(f"""SELECT tr, coalesce(l[{i + 1}], -1) FROM (SELECT tr, min(qr, {a.top_k}) AS l FROM
+                                  read_parquet('{r / 'cand_*.parquet'}') GROUP BY tr)""").fetchnumpy()
+            cand[col["tr"], i] = list(col.values())[1]
+    centre = cover(cand)
+    keys = con.execute(f"SELECT key FROM read_parquet('{r / 'nodes.parquet'}') ORDER BY rank").fetchnumpy()["key"]
+    con.execute(f"""COPY (SELECT c, m FROM (SELECT unnest($1) AS c, unnest($2) AS m) ORDER BY c, c <> m, m)
+                    TO '{r / 'round.tsv'}' (FORMAT csv, DELIMITER '\t', HEADER false)""",
+                [keys[centre], keys])
+    shutil.rmtree(r / "duckdb_tmp", ignore_errors=True)
+
+
+def compose(a):
+    """Names for the owner table: final.parquet, clusters.tsv.gz and summary.json."""
+    d = Path(a.dir)
+    con = connect(d, a.threads, a.mem_gb)
+    offs = json.loads((d / "shards.json").read_text())
+    look = " UNION ALL ".join(
+        f"SELECT key + {o} AS key, name FROM read_csv('{d / f's{k}' / 'in0.lookup'}', delim='\t', header=false, "
+        f"columns={{'key': 'BIGINT', 'name': 'VARCHAR', 'f': 'INT'}})" for k, o in enumerate(offs[:-1]))
+    con.execute(f"CREATE TABLE names AS {look}")
+    con.execute(f"""COPY (SELECT p.name AS piece, c.name AS cluster FROM read_parquet('{d / 'owner.parquet'}') o
+                    JOIN names p ON o.piece = p.key JOIN names c ON o.c = c.key) TO '{d / 'final.parquet'}'
+                    (FORMAT parquet)""")
+    con.execute(f"COPY (SELECT cluster, piece FROM '{d / 'final.parquet'}' ORDER BY cluster, piece) "
+                f"TO '{d / 'clusters.tsv.gz'}' (FORMAT csv, DELIMITER '\t', HEADER false, QUOTE '', COMPRESSION gzip)")
+    cur = con.execute(f"""SELECT count(*) AS clusters, sum(n) AS pieces, count(*) FILTER (n = 1) AS singletons,
+        count(*) FILTER (n >= 5) AS ge5, count(*) FILTER (n >= 25) AS ge25, count(*) FILTER (n >= 100) AS ge100,
+        sum(n) FILTER (n >= 5) AS pieces_in_ge5, max(n) AS largest,
+        (SELECT count(DISTINCT split_part(piece, '_', 1)) FROM '{d / 'final.parquet'}') AS proteins
+        FROM (SELECT cluster, count(*) AS n FROM '{d / 'final.parquet'}' GROUP BY cluster)""")
+    sizes = dict(zip([c[0] for c in cur.description], cur.fetchone()))
+    lv = [ln.split("\t") for ln in (d / "levels.tsv").read_text().splitlines()]
+    out = {"frac": a.frac, "shards": len(offs) - 1,
+           "levels": [{"level": x, "in": int(i), "clusters": int(k)} for x, i, k in lv],
+           **{k: int(v) for k, v in sizes.items()}}
+    (d / "summary.json").write_text(json.dumps(out, indent=1) + "\n")
+    shutil.rmtree(d / "duckdb_tmp", ignore_errors=True)
 
 
 class Ladder:
     def __init__(self, a):
         self.a, self.d = a, Path(a.dir)
         self.d.mkdir(parents=True, exist_ok=True)
-        self.st = self.d / "stages.tsv"
+        tag = f"_s{a.shard}" if a.part == "shard" else ""  # array tasks: one record each, read together by scale
+        self.st = self.d / f"stages{tag}.tsv"
         if not self.st.exists():
             self.st.write_text("\t".join(COLS) + "\n")
         self.done = {ln.split("\t")[0] for ln in self.st.read_text().splitlines()[1:]}
-        self.log = open(self.d / "stages.log", "a")
+        self.log = open(self.d / f"stages{tag}.log", "a")
 
     def stage(self, name, cmd):
         """Run cmd as a child; record wall, CPU (rusage of the child and its waited-for descendants), peak RSS, disk."""
         if name in self.done:
             return
         print(f"{time.strftime('%H:%M:%S')} {name}: {' '.join(map(str, cmd))}", file=self.log, flush=True)
-        t, peak = time.time(), du(self.d)
+        t, peak, last = time.time(), du(self.d), time.time()
         p = subprocess.Popen(list(map(str, cmd)), stdout=self.log, stderr=subprocess.STDOUT)
-        last = 0.0
         while True:
             pid, status, ru = os.wait4(p.pid, os.WNOHANG)
             if pid:
@@ -110,84 +257,194 @@ class Ladder:
             f.write("\t".join(str(x) if isinstance(x, str) else f"{x:.2f}" for x in row) + "\n")
         self.done.add(name)
 
-    def rm(self, *names):
-        """Delete files and directories named n or n.*, and symlinks n_*: later databases' headers link to in0's
-        headers (in0_h, in0.lookup, in0.source), which are kept."""
-        for n in names:
-            for p in [*self.d.glob(n), *self.d.glob(f"{n}.*"), *self.d.glob(f"{n}_*")]:
-                if p.is_symlink() or (p.name.startswith(f"{n}.") and p.suffix not in (".lookup", ".source")) \
-                        or p.name == n:
-                    shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+    @staticmethod
+    def rm(*paths):
+        """Delete MMseqs2 databases (p, p.*, p_*) and directories."""
+        for p in map(Path, paths):
+            for f in [p, *p.parent.glob(p.name + ".*"), *p.parent.glob(p.name + "_*")]:
+                if f.is_dir() and not f.is_symlink():
+                    shutil.rmtree(f)
+                elif f.exists() or f.is_symlink():
+                    f.unlink()
+
+    def consensus(self, where, db, clu, out, keys=None):
+        """out: the consensus of clu's clusters (of those whose representative is in keys, if given)."""
+        mm, th, w = ["mmseqs"], ["--threads", self.a.threads], self.d / "work"
+        w.mkdir(exist_ok=True)
+        if keys:
+            self.stage(f"subdb@{where}", [*mm, "createsubdb", keys, clu, w / "clu"])
+            clu = w / "clu"
+        self.stage(f"align@{where}", [*mm, "align", db, db, clu, w / "aln", "-a", "-e", "inf", *th])
+        self.stage(f"profile@{where}", [*mm, "result2profile", db, db, w / "aln", w / "prof", "--compressed", 1, *th])
+        self.rm(w / "aln")
+        if out:
+            self.stage(f"consensus@{where}", [*mm, "profile2consensus", w / "prof", out, "--compressed", 1, *th])
+            self.rm(w / "prof")
+        if keys:
+            self.rm(w / "clu")
+        return w / "prof"
+
+    def concat(self, where, parts, out):
+        """Join databases with distinct keys into out, pairwise (each round halves the list)."""
+        n = 0
+        while len(parts) > 1:
+            nxt = []
+            for i in range(0, len(parts) - 1, 2):
+                j = self.d / "work" / f"cat{where}_{n}"
+                n += 1
+                for suf in ("", "_h"):
+                    self.stage(f"concat@{where}{j.name}{suf}", ["mmseqs", "concatdbs", f"{parts[i]}{suf}",
+                                                                 f"{parts[i + 1]}{suf}", f"{j}{suf}",
+                                                                 "--preserve-keys", 1, "--threads", 1])
+                self.rm(*parts[i:i + 2])
+                nxt.append(j)
+            if len(parts) % 2:
+                nxt.append(parts[-1])
+            parts = nxt
+        # ponytail: a crash inside the joins can leave parts deleted but not joined; then delete r<n>/ and resubmit
+        if Path(f"{parts[0]}.dbtype").exists():
+            for f in self.d.glob(f"work/{Path(parts[0]).name}*"):
+                f.rename(out.parent / f.name.replace(Path(parts[0]).name, out.name, 1))
 
     def run(self):
         a, d = self.a, self.d
         me = [sys.executable, __file__]
+        com = ["--threads", a.threads, "--mem-gb", a.mem_gb]
         th = ["--threads", a.threads]
         mem = ["--split-memory-limit", f"{int(a.mem_gb * 0.7)}G"] if a.mem_gb else []
         cov = ["-c", a.cov, "--cov-mode", 0]
         mm = ["mmseqs"]
-        self.stage("chop", [*me, "chop", "--release", a.release, "--clusters", a.clusters, "--frac", a.frac,
-                            "--out", d / "pieces.faa", "--piece", a.piece, "--step", a.step,
-                            "--threads", a.threads, "--mem-gb", a.mem_gb])
-        self.stage("createdb", [*mm, "createdb", d / "pieces.faa", d / "in0"])
-        self.rm("pieces.faa")
-        rungs = a.rungs.split(",")
-        for i, t in enumerate(rungs):
-            db, clu, tmp = d / f"in{i}", d / f"clu{i}", d / f"tmp{i}"
-            if t == "p":  # the previous rung's profiles against its consensus representatives, then set cover
-                self.stage(f"r{i}_search", [*mm, "search", d / f"prof{i - 1}", db, d / f"res{i}", tmp, "-e", "1e-3",
-                                            *cov, "--max-seqs", a.max_seqs, *th, *mem])
-                self.rm(f"tmp{i}")
-                self.stage(f"r{i}_clust", [*mm, "clust", db, d / f"res{i}", clu, *th])
-                self.rm(f"res{i}")
-            else:
-                ident = float(t)
-                how = ["linclust"] if ident >= a.linclust else ["cluster", "-s", a.s]
-                self.stage(f"r{i}_{how[0]}{t}", [*mm, how[0], db, clu, tmp, "--min-seq-id", ident, *cov, *how[1:],
-                                                 *th, *mem])
-                self.rm(f"tmp{i}")
-            self.stage(f"r{i}_tsv", [*mm, "createtsv", db, db, clu, d / f"rung{i}.tsv", *th])
-            if i + 1 < len(rungs):  # the next rung's input: consensus representatives (and profiles, for a p round)
-                self.stage(f"r{i}_align", [*mm, "align", db, db, clu, d / f"aln{i}", "-a", "-e", "inf", *th])
-                self.stage(f"r{i}_profile", [*mm, "result2profile", db, db, d / f"aln{i}", d / f"prof{i}", *th])
-                self.rm(f"aln{i}")
-                self.stage(f"r{i}_consensus", [*mm, "profile2consensus", d / f"prof{i}", d / f"in{i + 1}", *th])
-            # no later stage reads this rung's input or clusters, nor the profiles before it
-            self.rm(f"in{i}", f"clu{i}", f"prof{i - 1}")
-        self.stage("compose", [*me, "compose", "--dir", d, "--rungs", len(rungs), "--threads", a.threads,
-                               "--mem-gb", a.mem_gb, "--frac", a.frac])
+        if a.part in ("all", "chop"):
+            self.stage("chop@all", [*me, "chop", "--release", a.release, "--clusters", a.clusters, "--frac", a.frac,
+                                    "--dir", d, "--piece", a.piece, "--step", a.step, "--shards", a.shards, *com])
+        if a.part == "chop":
+            return
+        offs = json.loads((d / "shards.json").read_text())
+
+        # rungs 0 and 1, shard by shard (or one shard, an array task); keys from offs[k]
+        for k in range(a.shards) if a.part == "all" else [a.shard] if a.part == "shard" else []:
+            s, fa = d / f"s{k}", sorted((d / "fasta" / f"shard={k}").glob("*"))
+            s.mkdir(exist_ok=True)
+            if offs[k + 1] == offs[k]:  # no pieces in this shard (a small fraction)
+                continue
+            if fa:
+                self.stage(f"createdb@s{k}", [*mm, "createdb", *fa, s / "in0", "--id-offset", offs[k],
+                                              "--shuffle", 0, "--compressed", 1])
+                got = sum(1 for _ in open(s / "in0.index"))
+                if got != offs[k + 1] - offs[k]:
+                    raise SystemExit(f"shard {k}: {got} pieces in in0, chop counted {offs[k + 1] - offs[k]}")
+                shutil.rmtree(d / "fasta" / f"shard={k}", ignore_errors=True)
+            self.stage(f"linclust@s{k}", [*mm, "linclust", s / "in0", s / "clu0", s / "tmp", "--min-seq-id", 0.5,
+                                          *cov, "--compressed", 1, *th, *mem])
+            self.rm(s / "tmp")
+            self.stage(f"levels@s{k}r0", [*mm, "prefixid", s / "clu0", s / "r0.tsv", "--tsv", 1, *th])
+            self.stage(f"owner@s{k}r0", [*me, "level", "--dir", d, "--tsv", s / "r0.tsv", "--out",
+                                         d / f"owner_s{k}.parquet", "--name", f"linclust50@s{k}", *com])
+            self.consensus(f"s{k}r0", s / "in0", s / "clu0", s / "cons0")
+            self.rm(s / "clu0")
+            for f in s.glob("in0*"):  # the pieces themselves; their headers and lookup stay (names)
+                if f.name in ("in0", "in0.index", "in0.dbtype") or f.name.startswith("in0.") and f.suffix.isdigit():
+                    f.unlink()
+            how = ["cluster", "-s", a.s] if a.rung30 == "cluster" else ["linclust", *L13]
+            self.stage(f"cluster@s{k}", [*mm, how[0], s / "cons0", s / "clu1", s / "tmp", "--min-seq-id", 0.3,
+                                         *cov, *how[1:], "--compressed", 1, *th, *mem])
+            self.rm(s / "tmp")
+            self.stage(f"levels@s{k}r1", [*mm, "prefixid", s / "clu1", s / "r1.tsv", "--tsv", 1, *th])
+            self.stage(f"owner@s{k}r1", [*me, "level", "--dir", d, "--tsv", s / "r1.tsv", "--owner",
+                                         d / f"owner_s{k}.parquet", "--out", d / f"owner_s{k}.parquet.1",
+                                         "--name", f"cluster30@s{k}", *com])
+            if (d / f"owner_s{k}.parquet.1").exists():
+                os.replace(d / f"owner_s{k}.parquet.1", d / f"owner_s{k}.parquet")
+        if a.part == "shard":
+            return
+        live = [k for k in range(a.shards) if offs[k + 1] > offs[k]]
+        if not (d / "owner.parquet").exists():
+            if missing := [k for k in live if not (d / f"owner_s{k}.parquet").exists()]:
+                raise SystemExit(f"shards {missing} have not finished their 30% rung")
+            self.stage("owner@shards", [*me, "level-concat", "--dir", d, *com])
+        if a.join:  # across shards: the 30% representatives, Linclust at 30% on a 13-letter alphabet (linear)
+            j = d / "join"
+            j.mkdir(exist_ok=True)
+            if not (j / "reps.dbtype").exists():
+                parts = []
+                for k in live:
+                    self.stage(f"reps@s{k}", [*mm, "createsubdb", d / f"s{k}" / "clu1", d / f"s{k}" / "cons0",
+                                              d / "work" / f"reps{k}", "--subdb-mode", 0])
+                    parts.append(d / "work" / f"reps{k}")
+                self.concat("join", parts, j / "reps")
+            self.stage("join@all", [*mm, "linclust", j / "reps", j / "clu", j / "tmp", "--min-seq-id", 0.3, *cov,
+                                    *L13, "--compressed", 1, *th, *mem])
+            self.rm(j / "tmp")
+            self.stage("levels@join", [*mm, "prefixid", j / "clu", j / "join.tsv", "--tsv", 1, *th])
+            self.stage("owner@join", [*me, "level", "--dir", d, "--tsv", j / "join.tsv", "--owner",
+                                      d / "owner.parquet", "--out", d / "owner.parquet.1", "--name", "join30", *com])
+            if (d / "owner.parquet.1").exists():
+                os.replace(d / "owner.parquet.1", d / "owner.parquet")
+            shutil.rmtree(j, ignore_errors=True)
+        sources = [(d / f"s{k}" / "cons0", d / f"s{k}" / "clu1") for k in live]
+        bounds = [[offs[k], offs[k + 1]] for k in live]
+
+        for r in range(1, a.rounds + 1):
+            rd = d / f"r{r}"
+            rd.mkdir(exist_ok=True)
+            self.stage(f"plan@r{r}", [*me, "plan", "--round-dir", rd, "--owner", d / "owner.parquet", "--sources",
+                                      json.dumps(bounds), "--chunk-queries", a.chunk_queries, *com])
+            # the targets: every cluster's consensus, chunk by chunk, joined
+            parts = []
+            for j, (db, clu) in enumerate(sources):
+                for c in sorted((rd / "cons" / f"src={j}").glob("chunk=*"), key=lambda p: int(p.name[6:])):
+                    part = d / "work" / f"t{r}_{j}_{c.name[6:]}"
+                    if not Path(f"{part}.dbtype").exists() and not (rd / "targets.dbtype").exists():
+                        self.consensus(f"r{r}t{j}.{c.name[6:]}", db, clu, part, next(c.glob("*.csv")))
+                    parts.append(part)
+            if not (rd / "targets.dbtype").exists():
+                self.concat(f"r{r}", parts, rd / "targets")
+            # the queries: profiles of clusters of >= 2 pieces, chunk by chunk, reduced to top-k per target
+            for j, (db, clu) in enumerate(sources):
+                for c in sorted((rd / "query" / f"src={j}").glob("chunk=*"), key=lambda p: int(p.name[6:])):
+                    w, tag = d / "work", f"r{r}q{j}.{c.name[6:]}"
+                    if f"reduce@{tag}" in self.done:
+                        continue
+                    prof = self.consensus(tag, db, clu, None, next(c.glob("*.csv")))
+                    self.stage(f"search@{tag}", [*mm, "search", prof, rd / "targets", w / "res", w / "tmp", "-e",
+                                                 "1e-3", "-s", a.search_s, *cov, "--max-seqs", a.max_seqs, "--compressed", 1, *th,
+                                                 *mem])
+                    self.rm(w / "tmp", prof)
+                    self.stage(f"hits@{tag}", [*mm, "prefixid", w / "res", w / "hits.tsv", "--tsv", 1, *th])
+                    self.rm(w / "res")
+                    self.stage(f"reduce@{tag}", [*me, "reduce", "--round-dir", rd, "--tsv", w / "hits.tsv", "--out",
+                                                 rd / f"cand_{j}_{c.name[6:]}.parquet", "--top-k", a.top_k, *com])
+            self.stage(f"resolve@r{r}", [*me, "resolve", "--round-dir", rd, "--top-k", a.top_k, *com])
+            if r < a.rounds:  # the next round's clusters as an MMseqs2 clustering DB over these targets
+                self.stage(f"clusterdb@r{r}", [*mm, "tsv2db", rd / "round.tsv", rd / "clu", "--output-dbtype", 6])
+            self.stage(f"owner@r{r}", [*me, "level", "--dir", d, "--tsv", rd / "round.tsv", "--owner",
+                                       d / "owner.parquet", "--out", d / "owner.parquet.1", "--name", f"round{r}",
+                                       *com])
+            if (d / "owner.parquet.1").exists():
+                os.replace(d / "owner.parquet.1", d / "owner.parquet")
+            for p in rd.glob("cand_*.parquet"):
+                p.unlink()
+            for x in ("cons", "query"):
+                shutil.rmtree(rd / x, ignore_errors=True)
+            if r > 1:  # the previous round's targets and clusters are no longer read
+                self.rm(d / f"r{r - 1}" / "targets", d / f"r{r - 1}" / "clu")
+            sources = [(rd / "targets", rd / "clu")]
+            bounds = [[0, 2**62]]
+        self.stage("compose@all", [*me, "compose", "--dir", d, "--frac", a.frac, *com])
+        for k in range(a.shards):  # what is left: the names (in0 headers, lookup) are in final.parquet now
+            shutil.rmtree(d / f"s{k}", ignore_errors=True)
+        for r in range(1, a.rounds + 1):
+            shutil.rmtree(d / f"r{r}", ignore_errors=True)
+        shutil.rmtree(d / "work", ignore_errors=True)
 
 
-def compose(a):
-    """Each piece's final cluster: rung0 maps pieces to representatives, each later rung maps those onward."""
-    import duckdb
+def level_concat(a):
     d = Path(a.dir)
-    con = duckdb.connect()
-    con.execute(f"SET temp_directory = '{d / 'duckdb_tmp'}'")
-    con.execute(f"SET threads = {a.threads}")
-    if a.mem_gb:
-        con.execute(f"SET memory_limit = '{int(a.mem_gb * 0.8)}GB'")
-    rd = "read_csv('{}', delim='\t', header=false, columns={{'r': 'VARCHAR', 'm': 'VARCHAR'}})"
-    per = []
-    for i in range(a.rungs):
-        n, k = con.execute(f"SELECT count(*), count(DISTINCT r) FROM {rd.format(d / f'rung{i}.tsv')}").fetchone()
-        per.append({"rung": i, "in": n, "clusters": k})
-    q = f"SELECT m AS piece, r AS c FROM {rd.format(d / 'rung0.tsv')}"
-    for i in range(1, a.rungs):
-        q = f"SELECT x.piece, y.r AS c FROM ({q}) x JOIN {rd.format(d / f'rung{i}.tsv')} y ON x.c = y.m"
-    con.execute(f"COPY (SELECT piece, c AS cluster FROM ({q})) TO '{d / 'final.parquet'}' (FORMAT parquet)")
-    # the pipeline's CLUSTERS (profile-clusters): representative, member; a cluster's rows together
-    con.execute(f"COPY (SELECT cluster, piece FROM '{d / 'final.parquet'}' ORDER BY cluster, piece) "
-                f"TO '{d / 'clusters.tsv.gz'}' (FORMAT csv, DELIMITER '\t', HEADER false, QUOTE '', COMPRESSION gzip)")
-    cur = con.execute(f"""SELECT count(*) AS clusters, sum(n) AS pieces, count(*) FILTER (n = 1) AS singletons,
-        count(*) FILTER (n >= 5) AS ge5, count(*) FILTER (n >= 25) AS ge25, count(*) FILTER (n >= 100) AS ge100,
-        sum(n) FILTER (n >= 5) AS pieces_in_ge5, max(n) AS largest,
-        (SELECT count(DISTINCT split_part(piece, '_', 1)) FROM '{d / 'final.parquet'}') AS proteins
-        FROM (SELECT cluster, count(*) AS n FROM '{d / 'final.parquet'}' GROUP BY cluster)""")
-    sizes = dict(zip([c[0] for c in cur.description], cur.fetchone()))
-    out = {"frac": a.frac, "rungs": per, **{k: int(v) for k, v in sizes.items()}}
-    (d / "summary.json").write_text(json.dumps(out, indent=1) + "\n")
-    shutil.rmtree(d / "duckdb_tmp", ignore_errors=True)
+    con = connect(d, a.threads, a.mem_gb)
+    con.execute(f"COPY (SELECT * FROM read_parquet('{d / 'owner_s*.parquet'}')) TO '{d / 'owner.parquet'}' "
+                "(FORMAT parquet)")
+    for f in d.glob("owner_s*.parquet"):
+        f.unlink()
 
 
 def fit(xs, ys):
@@ -203,37 +460,67 @@ def scale(a):
     runs = []
     for d in map(Path, a.dirs):
         s = json.loads((d / "summary.json").read_text())
-        rows = [ln.split("\t") for ln in (d / "stages.tsv").read_text().splitlines()[1:]]
-        runs.append((s["pieces"], s, {r[0]: list(map(float, r[1:])) for r in rows}))
+        kinds = {}
+        for ln in [x for f in sorted(d.glob("stages*.tsv")) for x in f.read_text().splitlines()[1:]]:
+            name, *v = ln.split("\t")
+            wall, cpu, rss, dpk, _ = map(float, v)
+            k = kinds.setdefault(name.split("@")[0], [0.0, 0.0, 0.0, 0.0])
+            k[0], k[1], k[2], k[3] = k[0] + wall, k[1] + cpu, max(k[2], rss), max(k[3], dpk)
+        runs.append((s["pieces"], s, kinds))
     runs.sort(key=lambda r: r[0])
     xs = np.array([r[0] for r in runs], float)
     full = a.full_pieces
-    print(f"fractions: " + ", ".join(f"{r[1]['frac']:g} ({r[0]:,.0f} pieces)" for r in runs))
-    print(f"\n| stage | CPU exponent | CPU-h at {full:.2g} pieces | wall h (pilot's threads) | "
-          f"RSS exponent | RSS GB | disk peak GB |")
+    print("fractions: " + ", ".join(f"{r[1]['frac']:g} ({r[0]:,.0f} pieces, {r[1]['shards']} shards)" for r in runs))
+    print(f"\n| stage kind | CPU exponent | CPU-h at {full:.2g} pieces | wall h (pilot's node) | RSS exponent | "
+          "RSS GB | disk peak GB |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
-    tot_cpu = tot_wall = 0.0
-    rss_max = disk_max = 0.0
+    tot_cpu = tot_wall = rss_max = disk_max = 0.0
     for st in runs[-1][2]:
         have = [(x, r[2][st]) for x, r in zip(xs, runs) if st in r[2]]
-        x = np.array([h[0] for h in have])
-        v = np.array([h[1] for h in have])  # wall, cpu, rss, disk peak, disk end
+        x, v = np.array([h[0] for h in have]), np.array([h[1] for h in have])
         bc, cc = fit(x, v[:, 1])
         br, cr = fit(x, v[:, 2])
         bd, cd = fit(x, v[:, 3])
         cpu = cc * full ** bc / 3600
-        wall = cpu / max(v[-1, 1] / max(v[-1, 0], 1e-9), 1.0)  # the largest fraction's CPU / wall carried over
+        wall = cpu / max(v[-1, 1] / max(v[-1, 0], 1e-9), 1.0)
         rss, disk = cr * full ** br, cd * full ** bd
-        tot_cpu, tot_wall = tot_cpu + cpu, tot_wall + wall
-        rss_max, disk_max = max(rss_max, rss), max(disk_max, disk)
+        tot_cpu, tot_wall, rss_max, disk_max = tot_cpu + cpu, tot_wall + wall, max(rss_max, rss), max(disk_max, disk)
         print(f"| {st} | {bc:.2f} | {cpu:,.0f} | {wall:,.1f} | {br:.2f} | {rss:,.0f} | {disk:,.0f} |")
     print(f"| **total** | | **{tot_cpu:,.0f}** | **{tot_wall:,.0f}** | | **{rss_max:,.0f}** (max) | "
           f"**{disk_max:,.0f}** (max) |")
-    print("\nclusters (final) per fraction: " + ", ".join(
+    print("\nfinal clusters: " + ", ".join(
         f"{r[1]['frac']:g}: {r[1]['clusters']:,} ({r[1]['clusters'] / r[0]:.3f} per piece, {r[1]['ge25']:,} >= 25)"
         for r in runs))
-    print("rung reduction (clusters / in): " + "; ".join(
-        f"{r[1]['frac']:g}: " + ", ".join(f"{p['clusters'] / p['in']:.3f}" for p in r[1]["rungs"]) for r in runs))
+    for r in runs:
+        lv = {}
+        for x in r[1]["levels"]:
+            n = x["level"].split("@")[0]
+            i, k = lv.get(n, (0, 0))
+            lv[n] = (i + x["in"], k + x["clusters"])
+        print(f"levels {r[1]['frac']:g}: " + ", ".join(f"{n} {k / i:.3f}" for n, (i, k) in lv.items()))
+
+
+def modules(a):
+    """Wall seconds per MMseqs2 module within each stage kind, from D/stages.log (MMseqs2's "Time for processing"
+    lines, attributed to the module whose command line came last): where a stage's time goes, e.g. prefilter
+    against align inside cluster and search."""
+    import re
+    for d in map(Path, a.dirs):
+        kind = mod = None
+        tot = {}
+        for ln in (x for f in sorted(d.glob("stages*.log")) for x in open(f, errors="replace")):
+            if m := re.match(r"\d\d:\d\d:\d\d (\w+)@", ln):
+                kind = m.group(1)
+            elif m := re.match(r"([a-z0-9]+) /", ln):
+                mod = m.group(1)
+            elif ln.startswith("Time for processing:"):
+                t = sum(float(v) * {"h": 3600, "m": 60, "s": 1, "ms": 1e-3}[u]
+                        for v, u in re.findall(r"(\d+)(ms|h|m|s)\b", ln))
+                tot[(kind, mod)] = tot.get((kind, mod), 0.0) + t
+        print(f"{d}:")
+        for k in sorted({k for k, _ in tot}):
+            row = sorted(((t, m) for (kk, m), t in tot.items() if kk == k), reverse=True)
+            print(f"  {k}: " + ", ".join(f"{m} {t:,.0f} s" for t, m in row if t >= 0.5))
 
 
 def selftest():
@@ -241,9 +528,13 @@ def selftest():
     b, c = fit(np.array([1e3, 1e4, 1e5]), np.array([2e3, 2e4 * 10 ** 0.2, 2e5 * 10 ** 0.4]))
     assert abs(b - 1.2) < 1e-9 and abs(c - 2e3 / 1e3 ** 1.2) < 1e-6, (b, c)
     import duckdb
-    got = duckdb.sql(f"SELECT list_sort(list_distinct(list_append(range(0, greatest(L - 100, 0) + 1, 50), "
-                     f"greatest(L - 100, 0)))) FROM (VALUES (60), (100), (150), (230)) t(L)").fetchall()
+    got = duckdb.sql("SELECT list_sort(list_distinct(list_append(range(0, greatest(L - 100, 0) + 1, 50), "
+                     "greatest(L - 100, 0)))) FROM (VALUES (60), (100), (150), (230)) t(L)").fetchall()
     assert [g[0] for g in got] == [[0], [0], [0, 50], [0, 50, 100, 130]], got
+    # 0 <- 1 <- 2 (1 hit by 0, 2 hit by 1): 0 centre, 1 joins 0, 2 a centre (its better candidate 1 is not one);
+    # 3 hit by 2 and 0: joins 0; 4 hit by nothing: its own
+    cand = np.array([[-1, -1], [0, -1], [1, -1], [2, 0], [-1, -1]])
+    assert cover(cand).tolist() == [0, 0, 2, 0, 4], cover(cand)
     print("pieces selftest ok")
 
 
@@ -252,31 +543,57 @@ def main():
         return selftest()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("chop", "ladder", "compose"):
-        p = sub.add_parser(name)
-        p.add_argument("--frac", type=float, default=1.0)
-        p.add_argument("--threads", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", 8)))
-        p.add_argument("--mem-gb", type=float, default=0)
-        if name != "compose":
-            p.add_argument("--release", required=True)
-            p.add_argument("--clusters", required=True)
-            p.add_argument("--piece", type=int, default=PIECE)
-            p.add_argument("--step", type=int, default=STEP)
-    sub.choices["chop"].add_argument("--out", required=True)
-    lad = sub.choices["ladder"]
-    lad.add_argument("--dir", required=True)
-    lad.add_argument("--rungs", default="0.5,0.3,p,p")
-    lad.add_argument("--linclust", type=float, default=0.5, help="identities at or above this run linclust")
-    lad.add_argument("-s", default="4", help="cluster's sensitivity below --linclust")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--threads", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", 8)))
+    common.add_argument("--mem-gb", type=float, default=0)
+    p = {n: sub.add_parser(n, parents=[common]) for n in ("ladder", "chop", "level", "level-concat", "plan", "reduce",
+                                                           "resolve", "compose")}
+    for n in ("ladder", "chop"):
+        p[n].add_argument("--release", required=True)
+        p[n].add_argument("--clusters", required=True)
+        p[n].add_argument("--piece", type=int, default=PIECE)
+        p[n].add_argument("--step", type=int, default=STEP)
+        p[n].add_argument("--shards", type=int, default=8)
+    for n in ("ladder", "chop", "compose"):
+        p[n].add_argument("--frac", type=float, default=1.0)
+    for n in ("ladder", "chop", "level", "level-concat", "compose"):
+        p[n].add_argument("--dir", required=True)
+    for n in ("plan", "reduce", "resolve"):
+        p[n].add_argument("--round-dir", required=True)
+    for n in ("ladder", "reduce", "resolve"):
+        p[n].add_argument("--top-k", type=int, default=4)
+    for n in ("ladder", "plan"):
+        p[n].add_argument("--chunk-queries", type=int, default=2_000_000, help="query profiles per search chunk (each chunk indexes all targets once)")
+    lad = p["ladder"]
+    lad.add_argument("--rounds", type=int, default=2)
+    lad.add_argument("--part", choices=["all", "chop", "shard", "final"], default="all",
+                     help="all in one job, or as a SLURM pipeline: chop; then one shard per array task (--shard); then final")
+    lad.add_argument("--shard", type=int, default=0)
+    lad.add_argument("--join", action="store_true",
+                     help="after the shards' 30%% rung, join their representatives across shards (13-letter Linclust at 30%%)")
+    lad.add_argument("-s", default="4", help="the 30%% rung's sensitivity (--rung30 cluster)")
+    lad.add_argument("--rung30", choices=["cluster", "linclust"], default="cluster",
+                     help="the 30%% rung: cluster -s (prefilter grows faster than linear) or 13-letter Linclust (linear)")
+    lad.add_argument("--search-s", default="5.7", help="the profile rounds' search sensitivity (its k-mer matches, and so its cost, grow with the targets)")
     lad.add_argument("--cov", type=float, default=0.6)
-    lad.add_argument("--max-seqs", type=int, default=1000, help="hits kept per profile in a p round")
-    sub.choices["compose"].add_argument("--dir", required=True)
-    sub.choices["compose"].add_argument("--rungs", type=int, required=True)
+    lad.add_argument("--max-seqs", type=int, default=1000, help="prefilter hits kept per profile in a round")
+    for n in ("level", "reduce"):
+        p[n].add_argument("--tsv", required=True)
+        p[n].add_argument("--out", required=True)
+    p["level"].add_argument("--owner")
+    p["level"].add_argument("--name", required=True)
+    p["plan"].add_argument("--owner", required=True)
+    p["plan"].add_argument("--sources", required=True)
     sc = sub.add_parser("scale")
     sc.add_argument("dirs", nargs="+")
     sc.add_argument("--full-pieces", type=float, default=6.3e9)
+    sub.add_parser("modules").add_argument("dirs", nargs="+")
     a = ap.parse_args()
-    {"chop": chop, "ladder": lambda a: Ladder(a).run(), "compose": compose, "scale": scale}[a.cmd](a)
+    if a.cmd == "ladder" and a.join and a.rounds:
+        ap.error("--join is for --rounds 0 (the rounds read each shard's own 30% clusters)")
+    {"ladder": lambda a: Ladder(a).run(), "chop": chop, "level": level, "level-concat": level_concat,
+     "plan": plan, "reduce": reduce, "resolve": resolve, "compose": compose,
+     "scale": scale, "modules": modules}[a.cmd](a)
 
 
 if __name__ == "__main__":

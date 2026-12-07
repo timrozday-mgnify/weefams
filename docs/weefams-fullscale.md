@@ -163,7 +163,7 @@ release:
    2.4 min, and at `--miss` 0.05 it kept 64,770 against 55,603.
 5. **Piece members:** `profile-clusters` takes a member named `<protein>_<start>` as that protein's piece (`--piece`,
    100); its protein's number stands for it in the exclusion and the sample. PEXTRACT cuts the piece, so PBUILD
-   aligns pieces. Whole-protein names work as before. Not in an image yet (the next after 0.15).
+   aligns pieces. Whole-protein names work as before. In image 0.16.
 6. **Image 0.14** carries 1–4, with TILE and `MERGE_CMP`; `propose/run.sh` no longer binds the repository's
    report scripts. `vov/run.sh` stays on 0.13, the image its rungs ran on.
 

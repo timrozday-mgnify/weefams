@@ -81,6 +81,26 @@ cd weefams/pieces && RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv FRAC=0
 Outputs per fraction in `f<FRAC>/`: `stages.tsv`, `summary.json`, and `clusters.tsv.gz` (representative, member;
 members `MGYP…_<start>`), which is a ready `CLUSTERS` for a ladder over pieces.
 
+## pieces30
+
+The pieces of the MGnify90 representatives clustered to 30%, for weefams: no profile rounds, sharded, with a
+cross-shard join (`docs/weefams-pieces-hpc.md`, "The 30% pipeline"). Not under sbatch: `run.sh` submits three
+chained jobs (chop, a shard array, final):
+
+```bash
+cd weefams/pieces30 && RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv bash run.sh
+```
+
+- **Settings:** `FRAC`, `SHARDS` (8), `RUNG30` (`cluster`, or `linclust` for a linear 30% rung), `PARALLEL` (2
+  shards at once), `OUT`.
+- **Output:** `$OUT/clusters.tsv.gz`, the weefams `CLUSTERS` for pieces.
+
+## gpuclust
+
+The benchmark of `explore/gpuclust.py`, the Linclust-shaped clusterer in CuPy, on one GPU (`docs/weefams-pieces-hpc.md`,
+Steps on the HPC, 8). It needs `../cupy.sif` (`apptainer pull ../cupy.sif docker://cupy/cupy:v13.6.0`) and
+`../inputs/gpuclust/{pieces,cons0}.faa` from the laptop's `data/review/gpuclust/`. Then `cd weefams/gpuclust && sbatch run.sh`.
+
 ## subset
 
 Development subsets, so a ladder runs in hours (`phase4/subset.py`, one DuckDB job): whole 30% groups, drawn at random

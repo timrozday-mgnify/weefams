@@ -6,13 +6,15 @@
 #SBATCH --cpus-per-task=32
 #SBATCH --mem=128G
 #SBATCH --export=ALL
-# Piece clustering to 30% and below (phase4/pieces.py; docs/weefams-pieces-hpc.md): the MGnify90 representatives
-# with hash below FRAC, cut into pieces of 100 every 50, then linclust 50%, cluster 30%, two profile rounds, with
-# consensus representatives. Every stage's wall, CPU, peak memory and disk go to f<FRAC>/stages.tsv.
+# Piece clustering to 30% and below in bounded disk (phase4/pieces.py; docs/weefams-pieces-hpc.md): the MGnify90
+# representatives with hash below FRAC, cut into pieces of 100 every 50; per protein-hash shard, linclust 50% and
+# cluster 30% with consensus representatives; then two profile rounds over all shards, searched chunk by chunk and
+# reduced to each target's top-k queries. Every stage's wall, CPU, peak memory and disk go to f<FRAC>/stages.tsv.
 #   RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv FRAC=0.000244140625 sbatch run.sh
 # RELEASE: the MGnify Proteins release directory (mgy_protein_sequences.parquet); CLUSTERS: the 30% table of the
 # MGnify90 representatives (representative, member), whose members are the proteins used.
-# Settings: FRAC (1 = everything), RUNGS=0.5,0.3,p,p, MAXSEQS=1000 (hits per profile in a p round), OUT=f$FRAC. Resubmitting resumes after the last finished stage.
+# Settings: FRAC (1 = everything), SHARDS=8, ROUNDS=2, CHUNK=2000000 (query profiles per search chunk), TOPK=4,
+# MAXSEQS=1000 (prefilter hits per profile), SEARCH_S=5.7 (the rounds' search sensitivity), OUT=f$FRAC. Resubmitting resumes after the last finished stage.
 # Size --cpus-per-task, --mem and --time per fraction (docs/weefams-pieces-hpc.md); memory is passed on to MMseqs2
 # (--split-memory-limit, 70%) and DuckDB (80%).
 # Then, over the finished fractions:  apptainer exec ../weefams_0.16.sif python /opt/mgx/phase4/pieces.py scale f*/
@@ -31,7 +33,8 @@ for p in "$release" "$clusters" "$(realpath "$RELEASE")" "$(realpath "$CLUSTERS"
 done
 mem=$(( ${SLURM_MEM_PER_NODE:-131072} / 1024 ))
 "$bin" exec "${binds[@]}" "$sif" python /opt/mgx/phase4/pieces.py ladder --release "$release" --clusters "$clusters" \
-    --frac "$FRAC" --dir "${OUT:-f$FRAC}" --rungs "${RUNGS:-0.5,0.3,p,p}" --max-seqs "${MAXSEQS:-1000}" \
+    --frac "$FRAC" --dir "${OUT:-f$FRAC}" --shards "${SHARDS:-8}" --rounds "${ROUNDS:-2}" \
+    --chunk-queries "${CHUNK:-2000000}" --top-k "${TOPK:-4}" --max-seqs "${MAXSEQS:-1000}" --search-s "${SEARCH_S:-5.7}" \
     --threads "${SLURM_CPUS_PER_TASK:-32}" --mem-gb "$mem"
 column -t "${OUT:-f$FRAC}/stages.tsv"
 cat "${OUT:-f$FRAC}/summary.json"
