@@ -91,14 +91,14 @@ chained jobs (chop, a shard array, final):
 cd weefams/pieces30 && RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv bash run.sh
 ```
 
-- **Settings:** `FRAC`, `SHARDS` (8), `RUNG30` (`cluster`, or `linclust` for a linear 30% rung), `PARALLEL` (2
-  shards at once), `OUT`.
+- **Settings:** `FRAC`, `SHARDS` (8), `RUNG30` (`cluster`; `linclust` for a linear 30% rung on CPUs; `gpuclust` for
+  a linear one on GPUs, `GRES` default `gpu:1`), `PARALLEL` (2 shards at once), `OUT`.
 - **Output:** `$OUT/clusters.tsv.gz`, the weefams `CLUSTERS` for pieces.
 
 ## gpuclust
 
 The benchmark of `explore/gpuclust.py`, the Linclust-shaped clusterer in CuPy, on one GPU (`docs/weefams-pieces-hpc.md`,
-Steps on the HPC, 8). It needs `../cupy.sif` (`apptainer pull ../cupy.sif docker://cupy/cupy:v13.6.0`) and
+Steps on the HPC, 8). It runs in the weefams image (CuPy in it) and needs
 `../inputs/gpuclust/{pieces,cons0}.faa` from the laptop's `data/review/gpuclust/`. Then `cd weefams/gpuclust && sbatch run.sh`.
 
 ## subset

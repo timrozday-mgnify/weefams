@@ -26,8 +26,12 @@ FROM python:3.12-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends procps && rm -rf /var/lib/apt/lists/*
 COPY container/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+# CuPy for explore/gpuclust.py (pieces.py --rung30 gpuclust) on x86 GPU nodes: the CUDA runtime and NVRTC as wheels,
+# no toolkit; needs the host driver (apptainer exec --nv), and without a GPU gpuclust falls back to numpy
+RUN if [ "$(uname -m)" = x86_64 ]; then pip install --no-cache-dir "cupy-cuda12x==14.2.0" \
+        "cuda-toolkit[cudart,nvrtc]==12.*"; fi
 COPY phase4/*.py /opt/mgx/phase4/
-COPY explore/propose*.py /opt/mgx/explore/
+COPY explore/propose*.py explore/gpuclust.py /opt/mgx/explore/
 COPY segjoin/segjoin.py /opt/mgx/segjoin/
 COPY --from=rust /src/segjoin/target/release/libsegjoin.so /opt/mgx/segjoin/target/release/
 COPY --from=rust /src/kfpfam/target/release/filter /usr/local/bin/kfpfam-filter
@@ -45,4 +49,4 @@ ENV KFPFAM_FILTER=/usr/local/bin/kfpfam-filter \
 RUN python -c "import sys; sys.path[:0] = ['/opt/mgx/phase4', '/opt/mgx/segjoin']; import stages, segjoin; print('ok')" \
     && python /opt/mgx/explore/propose.py --selftest \
     && test -x /usr/local/bin/kfpfam-filter && test -x /usr/local/bin/shardfa \
-    && mmseqs version && python /opt/mgx/phase4/pieces.py --selftest
+    && mmseqs version && python /opt/mgx/phase4/pieces.py --selftest && python /opt/mgx/explore/gpuclust.py

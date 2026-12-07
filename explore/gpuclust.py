@@ -1,4 +1,4 @@
-"""A Linclust-shaped clusterer for pieces as whole-array operations: numpy here, CuPy on a GPU (same code).
+"""A Linclust-shaped clusterer for pieces as whole-array operations: numpy on a CPU, CuPy on a GPU (same code).
 
 1. k-mers of each piece (optionally in a reduced alphabet); keep the m with the lowest hash per piece (each pass
    hashes with its own seed, so passes add pairs).
@@ -11,24 +11,36 @@
    other node joins its best-ranked centre neighbour. --rounds 2 clusters the centres again with new seeds (as
    Linclust's second k-mer pass over its representatives) and composes the two.
 
+Out of core: the sequences stay in host RAM and only chunks go to the device. The k-mers are taken one hash range at
+a time (a group of equal k-mers never spans two), recomputed from the sequences for each range, so the device holds
+at most --range-rows k-mers and their edges; only the edges that pass are kept, on the host, and the cover runs there.
+The result doesn't depend on the number of ranges (the self-test checks it).
+
 The settings measured against MMseqs2 (pfam sample, docs/weefams-pieces-hpc.md):
   50%: --id 0.5 -k 6 -m 40 --adj 3 --rounds 2
-  30%: --id 0.3 --alph 13 -k 7 -m 50 --adj 3 --rounds 2 --band 8 --gmin 50
+  30%: --id 0.3 --alph 13 -k 7 -m 50 --adj 3 --passes 2 --rounds 2 --band 8 --gmin 50
 
-  python explore/gpuclust.py IN.faa[.gz] OUT.tsv [--id 0.5] [--cov 0.6] [--alph 21] [-k 10] [-m 20] [--passes 1] [--rounds 1] [--adj 0] [--band 0] [--gmin 20]
+  python explore/gpuclust.py IN.faa[.gz] OUT.tsv [options]     (no arguments: the self-test)
 IN: one sequence per line after each header (as pieces.py's chop and MMseqs2's convert2fasta write them).
-OUT.tsv: representative, member (the input's names). The stage times printed are wall seconds; with no arguments,
-a self-test. Results: docs/weefams-pieces-hpc.md, "A clusterer of our own for the GPU".
+OUT.tsv: representative, member, a cluster's rows together and its representative first; the input's names, or with
+--keys DB.index (the MMseqs2 DB the FASTA came from, by convert2fasta: same order) the DB's keys, for tsv2db.
+Stage times are wall seconds. Results: docs/weefams-pieces-hpc.md, "A clusterer of our own for the GPU".
 """
 import argparse
 import gzip
 import time
+from collections import defaultdict
+
+import numpy as np
 
 try:
-    import cupy as xp  # ponytail: whole arrays on one device; chunk the k-mer table past device memory at full scale
-except ImportError:
-    import numpy as xp
-import numpy as np
+    import cupy as xp
+    if xp.cuda.runtime.getDeviceCount() < 1:
+        raise RuntimeError
+except Exception:  # no CuPy, or no GPU on this node: numpy
+    xp = np
+
+MAXH = np.uint64(2**64 - 1)
 
 
 def now():
@@ -36,6 +48,13 @@ def now():
     if xp is not np:
         xp.cuda.Stream.null.synchronize()
     return time.perf_counter()
+
+
+def host(a):
+    return a.get() if xp is not np else a
+
+
+dev = xp.asarray
 
 
 AA = "ARNDCQEGHILKMFPSTWYVX"
@@ -66,47 +85,65 @@ ALPH = {21: [*AA],
         10: ["A", "C", "DENQ", "FWY", "G", "H", "ILMV", "KR", "P", "ST", "X"]}
 
 
-def read(path):
-    names, seqs = [], []
-    for ln in (gzip.open if str(path).endswith(".gz") else open)(path, "rt"):
-        (names if ln[0] == ">" else seqs).append(ln[1:].strip() if ln[0] == ">" else ln.strip())
-    lens = np.array([len(s) for s in seqs], np.int32)
+REDUCE = {a: np.array([next(i for i, g in enumerate(gs) if c in g) for c in AA], np.int64) for a, gs in ALPH.items()}
+
+
+def read(path, names=True):
+    """FASTA with each sequence on one line -> (names or None, x: (n, L) residue codes, lens), on the host."""
+    with (gzip.open if str(path).endswith(".gz") else open)(path, "rb") as f:
+        raw = np.frombuffer(f.read() + b"\n", np.uint8)
+    nl = np.flatnonzero(raw == 10)
+    st = np.concatenate([[0], nl[:-1] + 1])
+    keep = nl > st  # no empty lines
+    st, nl = st[keep], nl[keep]
+    assert len(st) % 2 == 0 and (raw[st[0::2]] == ord(">")).all(), f"{path}: not one sequence line per header"
+    ss, lens = st[1::2], (nl[1::2] - st[1::2]).astype(np.int32)
     lut = np.full(256, AA.index("X"), np.uint8)
     lut[np.frombuffer(AA.encode(), np.uint8)] = np.arange(len(AA))
-    x = np.full((len(seqs), lens.max()), AA.index("X"), np.uint8)
-    flat = lut[np.frombuffer("".join(seqs).encode(), np.uint8)]
-    x[np.repeat(np.arange(len(seqs)), lens), np.arange(len(flat)) - np.repeat(np.cumsum(lens) - lens, lens)] = flat
-    return names, x, lens
+    L, c = int(lens.max()), 1 << 20
+    x, col = np.empty((len(lens), L), np.uint8), np.arange(L)
+    for a in range(0, len(lens), c):
+        idx = np.minimum(ss[a:a + c, None] + col, len(raw) - 1)
+        x[a:a + c] = np.where(col < lens[a:a + c, None], lut[raw[idx]], AA.index("X"))
+    nm = [raw[a + 1:b].tobytes().decode() for a, b in zip(st[0::2], nl[0::2])] if names else None
+    return nm, x, lens
 
 
-def kmers(x, lens, alph, k, m, seed):
-    """(piece, position, hash) of the m lowest-hash k-mers of each piece."""
-    red = xp.asarray(np.array([next(i for i, g in enumerate(ALPH[alph]) if a in g) for a in AA], np.int64))
-    r = red[x]
-    n, L = x.shape
-    w = L - k + 1
+def hashes(xc, lc, alph, k, seed):
+    """The k-mer hashes of a chunk (on the device): (rows, positions) uint64, MAXH past the end."""
+    r = dev(REDUCE[alph])[xc]
+    n, L = xc.shape
+    w = max(L - k + 1, 1)
     code = xp.zeros((n, w), xp.int64)
     for j in range(k):
         code = code * len(ALPH[alph]) + r[:, j:j + w]
     h = (code.astype(xp.uint64) ^ xp.uint64(seed * 0x9E3779B97F4A7C15 & (2**64 - 1))) * xp.uint64(0xBF58476D1CE4E5B9)
     h ^= h >> xp.uint64(31)
-    h[xp.arange(w)[None, :] > (lens[:, None] - k)] = xp.uint64(2**64 - 1)  # past the end
-    pos = xp.argsort(h, axis=1)[:, :m]
-    hh = xp.take_along_axis(h, pos, 1)
-    ok = hh != xp.uint64(2**64 - 1)
-    piece = xp.broadcast_to(xp.arange(n, dtype=xp.int32)[:, None], pos.shape)
-    return piece[ok], pos[ok].astype(xp.int32), hh[ok]
+    h[xp.arange(w)[None, :] > (lc[:, None] - k)] = MAXH
+    return h
 
 
-def edges(piece, pos, h, lens, adj=0):
-    """member -> centre (the group's longest piece) for each hash group; with the diagonal centre pos - member pos."""
-    o = xp.lexsort(xp.stack([piece, -lens[piece], h]))
+def order(*keys):
+    """Indices sorting by keys[-1], then keys[-2], ... (as lexsort), by stable single-key sorts: integer keys of
+    different widths stay exact (lexsort of a stacked array casts uint64 hashes to float64), and it's much faster."""
+    o = xp.argsort(keys[0], kind="stable")
+    for k in keys[1:]:
+        o = o[xp.argsort(k[o], kind="stable")]
+    return o
+
+
+def edges(piece, pos, h, plen, adj=0):
+    """For each group of equal hashes: member -> centre (the longest piece), and -> each of the next adj members;
+    with the diagonal (centre position - member position)."""
+    if not len(h):
+        return piece, piece, pos
+    o = order((127 - plen).astype(xp.int64) << 31 | piece, h)  # by hash, then the longest, then the first piece
     piece, pos, h = piece[o], pos[o], h[o]
-    start = xp.concatenate([xp.array([True]), h[1:] != h[:-1]])
+    start = xp.concatenate([xp.ones(1, bool), h[1:] != h[:-1]])
     grp = xp.cumsum(start) - 1
     first = xp.flatnonzero(start)[grp]  # each row's group's first row
     m, c, d = [piece], [piece[first]], [pos[first] - pos]
-    for o in range(1, adj + 1):  # and the next adj members in the group (MMseqs2's --num-adjacency)
+    for o in range(1, adj + 1):  # MMseqs2's --num-adjacency
         a, b = xp.arange(len(h) - o), xp.arange(o, len(h))
         same = grp[a] == grp[b]
         a, b = a[same], b[same]
@@ -116,23 +153,39 @@ def edges(piece, pos, h, lens, adj=0):
     return m[keep], c[keep], d[keep]
 
 
+def dedup(m, c, d):
+    """Each (member, centre, diagonal) once."""
+    if not len(m):
+        return m, c, d
+    o = order(d, m.astype(xp.int64) << 32 | c)
+    m, c, d = m[o], c[o], d[o]
+    new = xp.concatenate([xp.ones(1, bool), (m[1:] != m[:-1]) | (c[1:] != c[:-1]) | (d[1:] != d[:-1])])
+    return m[new], c[new], d[new]
+
+
+def gather(x, lens, idx):
+    """Rows of the host's sequences for device indices, on the device."""
+    i = host(idx)
+    return dev(x[i]), dev(lens[i])
+
+
 def score(x, lens, mem, cen, diag, chunk=1 << 20):
     """On each diagonal: the best ungapped local segment's (length, identities), the whole overlap's, and the
     segment's score."""
-    s62 = xp.asarray(np.array([[int(v) for v in r.split()] for r in B62.splitlines()], np.int16))
+    s62 = dev(np.array([[int(v) for v in r.split()] for r in B62.splitlines()], np.int16))
     L = x.shape[1]
     out = [xp.empty(len(mem), xp.int32) for _ in range(5)]
     i = xp.arange(L)[None, :]
     for a in range(0, len(mem), chunk):
-        m, c, d = mem[a:a + chunk], cen[a:a + chunk], diag[a:a + chunk, None]
+        (xm, lm), (xc, lc), d = gather(x, lens, mem[a:a + chunk]), gather(x, lens, cen[a:a + chunk]), diag[a:a + chunk, None]
+        n = len(d)
         j = i + d
-        ok = (i < lens[m][:, None]) & (j >= 0) & (j < lens[c][:, None])
-        xm, xc = x[m], xp.take_along_axis(x[c], xp.clip(j, 0, L - 1), 1)
+        ok = (i < lm[:, None]) & (j >= 0) & (j < lc[:, None])
+        xc = xp.take_along_axis(xc, xp.clip(j, 0, L - 1), 1)
         s = xp.where(ok, s62[xm, xc], -100).astype(xp.int32)
         idn = xp.cumsum(ok & (xm == xc), 1, dtype=xp.int32)
-        idn = xp.concatenate([xp.zeros((len(m), 1), xp.int32), idn], 1)
-        cur = xp.zeros(len(m), xp.int32)
-        st = xp.zeros(len(m), xp.int32)
+        idn = xp.concatenate([xp.zeros((n, 1), xp.int32), idn], 1)
+        cur, st = xp.zeros(n, xp.int32), xp.zeros(n, xp.int32)
         best, bs, be = cur.copy(), st.copy(), st.copy()
         for t in range(L):  # Kadane along the diagonal, all edges at once
             cur = cur + s[:, t]
@@ -141,7 +194,6 @@ def score(x, lens, mem, cen, diag, chunk=1 << 20):
             st = xp.where(reset, t + 1, st)
             up = cur > best
             best, bs, be = xp.where(up, cur, best), xp.where(up, st, bs), xp.where(up, t + 1, be)
-        n = len(m)
         out[0][a:a + n] = be - bs
         out[1][a:a + n] = idn[xp.arange(n), be] - idn[xp.arange(n), bs]
         out[2][a:a + n], out[3][a:a + n], out[4][a:a + n] = ok.sum(1), idn[:, -1], best
@@ -152,14 +204,14 @@ def banded(x, lens, mem, cen, diag, w, go=11, ge=1, chunk=1 << 16 if xp is np el
     """Local alignment with affine gaps (BLAST's 11 + 1 per residue) in a band of +-w around each diagonal, all pairs
     in step. Returns the best cell's (member span, centre span, identities, columns).
     ponytail: some 40 small kernels per cell column on a GPU; one fused kernel (cupy.RawKernel) if launches dominate."""
-    s62 = xp.asarray(np.array([[int(v) for v in r.split()] for r in B62.splitlines()], np.int32))
+    s62 = dev(np.array([[int(v) for v in r.split()] for r in B62.splitlines()], np.int32))
     L, B, NEG = x.shape[1], 2 * w + 1, -(1 << 20)
     out = [xp.empty(len(mem), xp.int32) for _ in range(4)]
     band = xp.arange(-w, w + 1)[None, :]
     for a in range(0, len(mem), chunk):
-        m, c, d = mem[a:a + chunk], cen[a:a + chunk], diag[a:a + chunk, None]
-        n = len(m)
-        xm, xc, lm, lc = x[m], x[c], lens[m][:, None], lens[c][:, None]
+        (xm, lm), (xc, lc), d = gather(x, lens, mem[a:a + chunk]), gather(x, lens, cen[a:a + chunk]), diag[a:a + chunk, None]
+        n = len(d)
+        lm, lc = lm[:, None], lc[:, None]
         rows = xp.arange(n)[:, None]
         Hp, Fp = xp.zeros((n, B), xp.int32), xp.full((n, B), NEG, xp.int32)
         Tp, TFp = xp.zeros((4, n, B), xp.int32), xp.zeros((4, n, B), xp.int32)  # start i, start j, identities, columns
@@ -209,98 +261,100 @@ def banded(x, lens, mem, cen, diag, w, go=11, ge=1, chunk=1 << 16 if xp is np el
 
 
 def cover(n, u, v, rank):
-    """Greedy cover on undirected edges (u, v); the node of lowest rank first. Returns each node's centre."""
-    u, v = xp.concatenate([u, v]), xp.concatenate([v, u])
+    """Greedy cover on undirected edges (u, v), on the host; the node of lowest rank first. Each node's centre."""
+    u, v = np.concatenate([u, v]), np.concatenate([v, u])
     b = rank[v] < rank[u]
     bu, bv = u[b], v[b]
-    nb = xp.bincount(bu, minlength=n)
-    state = xp.where(nb == 0, 1, 0).astype(xp.int8)  # 1 centre, 2 not, 0 undecided
-    while bool((state == 0).any()):
+    nb = np.bincount(bu, minlength=n)
+    state = np.where(nb == 0, 1, 0).astype(np.int8)  # 1 centre, 2 not, 0 undecided
+    while (state == 0).any():
         sv = state[bv]
-        has1 = xp.bincount(bu, weights=(sv == 1).astype(xp.float32), minlength=n) > 0
-        all2 = xp.bincount(bu, weights=(sv == 2).astype(xp.float32), minlength=n) == nb
+        has1 = np.bincount(bu, weights=sv == 1, minlength=n) > 0
+        all2 = np.bincount(bu, weights=sv == 2, minlength=n) == nb
         und = state == 0
         state[und & has1] = 2
         state[und & ~has1 & all2] = 1
     keep = state[v] == 1
     u, v = u[keep], v[keep]
-    o = xp.lexsort(xp.stack([rank[v], u]))
+    o = np.lexsort([rank[v], u])
     u, v = u[o], v[o]
-    f = xp.concatenate([xp.array([True]), u[1:] != u[:-1]])
-    centre = xp.arange(n)
-    nc = state != 1
-    centre[u[f]] = xp.where(nc[u[f]], v[f], u[f])
+    f = np.concatenate([np.ones(1, bool), u[1:] != u[:-1]])
+    centre = np.arange(n)
+    centre[u[f]] = np.where(state[u[f]] != 1, v[f], u[f])
     return centre
 
 
-def run(x, lens, ident, cov, alph, k, m, passes, rounds=1, adj=0, band=0, gmin=20):
+def run(x, lens, o):
     """rounds > 1: cluster the centres again with new hash seeds, and compose."""
-    centre, ne, nok, t = run1(x, lens, ident, cov, alph, k, m, passes, 0, adj, band, gmin)
-    for r in range(1, rounds):
-        reps = xp.unique(centre)
-        c2, e2, k2, t2 = run1(x[reps], lens[reps], ident, cov, alph, k, m, passes, r * passes, adj, band, gmin)
-        centre = reps[c2][xp.searchsorted(reps, centre)]
-        ne, nok, t = ne + e2, nok + k2, {a: t[a] + t2[a] for a in t}
-    return centre, ne, nok, t
+    t = defaultdict(float)
+    centre = run1(x, lens, o, 0, t)
+    for r in range(1, o.rounds):
+        reps = np.unique(centre)
+        c2 = run1(x[reps], lens[reps], o, r * o.passes, t)
+        centre = reps[c2][np.searchsorted(reps, centre)]
+    return centre, t
 
 
-def run1(x, lens, ident, cov, alph, k, m, passes, seed, adj, band=0, gmin=20):
-    t = {}
+def run1(x, lens, o, seed, t, chunk=1 << 18):
+    n = len(lens)
+    R = max(1, int(-(-n * o.m * o.passes // o.range_rows)))  # hash ranges
+    t["ranges"] = max(t["ranges"], R)
+    pairs, cut = [], [np.empty(n, np.uint64) for _ in range(o.passes)]
     t0 = now()
-    mem, cen, dg = [], [], []
-    for p in range(passes):
-        e = edges(*kmers(x, lens, alph, k, m, seed + p), lens, adj)
-        mem.append(e[0]), cen.append(e[1]), dg.append(e[2])
-    mem, cen, dg = (xp.concatenate(v) for v in (mem, cen, dg))
-    key = xp.unique((mem.astype(xp.int64) * len(lens) + cen) * 256 + dg + 128)  # ponytail: overflows past ~1e8 pieces
-    dg = (key % 256 - 128).astype(xp.int32)
-    mem, cen = (key // 256 // len(lens)).astype(xp.int32), (key // 256 % len(lens)).astype(xp.int32)
-    t["kmers+edges"] = now() - t0
+    for p in range(o.passes):  # each piece's m-th lowest hash: its k-mers in the pass are those at or under it
+        for a in range(0, n, chunk):
+            h = xp.sort(hashes(dev(x[a:a + chunk]), dev(lens[a:a + chunk]), o.alph, o.k, seed + p), 1)
+            cut[p][a:a + chunk] = host(h[:, min(o.m, h.shape[1]) - 1])
+    t["kmers+edges"] += now() - t0
+    for r in range(R):  # the range of a k-mer is by the first pass's hash, so a k-mer is in one range in every pass
+        t0 = now()
+        E = []
+        for p in range(o.passes):
+            P, Q, Hs, Ls = [], [], [], []
+            for a in range(0, n, chunk):
+                xc, lc = dev(x[a:a + chunk]), dev(lens[a:a + chunk])
+                h = hashes(xc, lc, o.alph, o.k, seed + p)
+                sel = (h <= dev(cut[p][a:a + chunk])[:, None]) & (h != MAXH)
+                if R > 1:
+                    h0 = h if p == 0 else hashes(xc, lc, o.alph, o.k, seed)
+                    sel &= ((h0 >> xp.uint64(32)) * xp.uint64(R)) >> xp.uint64(32) == r
+                i, j = xp.nonzero(sel)
+                P.append((i + a).astype(xp.int32)), Q.append(j.astype(xp.int32)), Hs.append(h[i, j]), Ls.append(lc[i])
+            E.append(edges(*(xp.concatenate(v) for v in (P, Q, Hs, Ls)), o.adj))
+            del P, Q, Hs, Ls
+        # ponytail: an edge found through two different k-mers in two ranges is scored in both (the pairs are deduped
+        # after scoring); a global dedup of scored edges if that duplication shows at scale
+        mem, cen, dg = dedup(*(xp.concatenate([e[i] for e in E]) for i in range(3)))
+        del E
+        t["kmers+edges"] += now() - t0
+        t0 = now()
+        t["edges"] += len(mem)
+        ok = xp.zeros(len(mem), bool)
+        sl, si, ol, oi, sc = score(x, lens, mem, cen, dg)
+        lm, lc = gather(x, lens, mem)[1], gather(x, lens, cen)[1]
+        for nn, ii in ((sl, si), (ol, oi)):  # the best segment, or the whole overlap, passes
+            ok |= (nn >= o.cov * lm) & (nn >= o.cov * lc) & (ii >= o.id * nn) & (nn > 0)
+        if o.band:  # the rest with an ungapped segment of score >= gmin: banded gapped alignment
+            g = xp.flatnonzero(~ok & (sc >= o.gmin))
+            ms, cs, idn, col = banded(x, lens, mem[g], cen[g], dg[g], o.band)
+            ok[g] = (ms >= o.cov * lm[g]) & (cs >= o.cov * lc[g]) & (idn >= o.id * col)
+            t["gapped pairs"] += len(g)
+        pairs.append(host(xp.minimum(mem[ok], cen[ok]).astype(xp.int64) * n + xp.maximum(mem[ok], cen[ok])))
+        t["score"] += now() - t0
     t0 = now()
-    ok = xp.zeros(len(mem), bool)
-    sl, si, ol, oi, sc = score(x, lens, mem, cen, dg)
-    for n, i in ((sl, si), (ol, oi)):  # the best segment, or the whole overlap, passes
-        ok |= (n >= cov * lens[mem]) & (n >= cov * lens[cen]) & (i >= ident * n) & (n > 0)
-    if band:  # the rest with an ungapped segment of score >= gmin: banded gapped alignment
-        g = xp.flatnonzero(~ok & (sc >= gmin))
-        ms, cs, idn, col = banded(x, lens, mem[g], cen[g], dg[g], band)
-        ok[g] = (ms >= cov * lens[mem[g]]) & (cs >= cov * lens[cen[g]]) & (idn >= ident * col)
-        t["gapped pairs"] = len(g)
-    t["score"] = now() - t0
-    t0 = now()
-    pair = xp.unique(xp.minimum(mem[ok], cen[ok]).astype(xp.int64) * len(lens) + xp.maximum(mem[ok], cen[ok]))
-    u, v = pair // len(lens), pair % len(lens)
-    deg = xp.bincount(u, minlength=len(lens)) + xp.bincount(v, minlength=len(lens))
-    rank = xp.empty(len(lens), xp.int64)
-    rank[xp.lexsort(xp.stack([-lens, -deg]))] = xp.arange(len(lens))
-    centre = cover(len(lens), u, v, rank)
-    t["cover"] = now() - t0
-    return centre, len(mem), int(ok.sum()), t
+    pair = np.unique(np.concatenate(pairs))
+    u, v = pair // n, pair % n
+    t["kept"] += len(pair)
+    deg = np.bincount(u, minlength=n) + np.bincount(v, minlength=n)
+    rank = np.empty(n, np.int64)
+    rank[np.lexsort([-lens, -deg])] = np.arange(n)
+    centre = cover(n, u, v, rank)
+    t["cover"] += now() - t0
+    return centre
 
 
-def selftest():
-    names = ["a", "b", "c", "d"]
-    s = ["MKVLAAGIVGLPNVGKSTLFNALTGA", "MKVLAAGIVGLPNVGKSTLFNALTGA", "WWWWCCCCHHHHPPPPYYYYMMMMWW", "KVLAAGIVGLPNVGKSTLFNALTGA"]
-    lut = {a: i for i, a in enumerate(AA)}
-    lens = np.array([len(q) for q in s], np.int32)
-    x = np.full((4, lens.max()), 20, np.uint8)
-    for r, q in enumerate(s):
-        x[r, :len(q)] = [lut[a] for a in q]
-    c, *_ = run(xp.asarray(x), xp.asarray(lens), 0.5, 0.6, 21, 5, 10, 1)
-    c = [int(v) for v in c]
-    assert c[0] == c[1] == c[3] and c[2] == 2, c
-    a, b = "MKVLAAGIVGLPNVGKSTLFNALTGAEELLKRWHE", "MKVLAAGIVGLPNVGKGGSTLFNALTGAEELLKRWHE"  # 2 inserted
-    x = np.full((2, len(b)), 20, np.uint8)
-    for r, q in enumerate((a, b)):
-        x[r, :len(q)] = [lut[ch] for ch in q]
-    ms, cs, idn, col = (int(v[0]) for v in banded(xp.asarray(x), xp.asarray(np.array([len(a), len(b)], np.int32)),
-                                                  xp.array([0]), xp.array([1]), xp.array([0], xp.int32), 4))
-    assert (ms, cs, idn, col) == (len(a), len(b), len(a), len(b)), (ms, cs, idn, col)
-    print("selftest ok")
-
-
-def main():
-    ap = argparse.ArgumentParser()
+def parser():
+    ap = argparse.ArgumentParser(description="Linclust-shaped clustering of pieces, numpy or CuPy")
     ap.add_argument("inp", nargs="?")
     ap.add_argument("out", nargs="?")
     ap.add_argument("--id", type=float, default=0.5)
@@ -313,17 +367,68 @@ def main():
     ap.add_argument("--adj", type=int, default=0)
     ap.add_argument("--band", type=int, default=0, help="banded gapped alignment of +-band (0: ungapped only)")
     ap.add_argument("--gmin", type=int, default=20, help="ungapped score a pair needs for the gapped alignment")
-    a = ap.parse_args()
+    ap.add_argument("--range-rows", type=float, default=5e7,
+                    help="k-mers on the device at once: the hash ranges are pieces x m x passes / this (2e7 on 16 GB)")
+    ap.add_argument("--keys", help="write the keys of this MMseqs2 .index (the DB the FASTA came from) for names")
+    return ap
+
+
+def selftest():
+    lut = {a: i for i, a in enumerate(AA)}
+
+    def enc(seqs):
+        lens = np.array([len(q) for q in seqs], np.int32)
+        x = np.full((len(seqs), lens.max()), AA.index("X"), np.uint8)
+        for r, q in enumerate(seqs):
+            x[r, :len(q)] = [lut[a] for a in q]
+        return x, lens
+
+    o = parser().parse_args(["--id", "0.5", "-k", "5", "-m", "10"])
+    s = ["MKVLAAGIVGLPNVGKSTLFNALTGA", "MKVLAAGIVGLPNVGKSTLFNALTGA", "WWWWCCCCHHHHPPPPYYYYMMMMWW", "KVLAAGIVGLPNVGKSTLFNALTGA"]
+    c = run(*enc(s), o)[0].tolist()
+    assert c[0] == c[1] == c[3] and c[2] == 2, c
+    a, b = "MKVLAAGIVGLPNVGKSTLFNALTGAEELLKRWHE", "MKVLAAGIVGLPNVGKGGSTLFNALTGAEELLKRWHE"  # 2 inserted
+    x, lens = enc([a, b])
+    got = tuple(int(v[0]) for v in banded(x, lens, dev(np.array([0])), dev(np.array([1])), dev(np.zeros(1, np.int32)), 4))
+    assert got == (len(a), len(b), len(a), len(b)), got
+    # families of 6, 25% substituted, some with a 2-residue insertion: the same clusters at any number of hash ranges
+    rng = np.random.default_rng(1)
+    fam = []
+    for _ in range(150):
+        root = rng.choice(list(AA[:20]), int(rng.integers(60, 101)))
+        for v in range(6):
+            q = np.where(rng.random(len(root)) < 0.25, rng.choice(list(AA[:20]), len(root)), root)
+            fam.append("".join(np.insert(q, len(q) // 2, ["G", "G"]) if v % 3 == 2 else q)[:100])
+    x, lens = enc(fam)
+    o = parser().parse_args("--id 0.3 --alph 13 -k 5 -m 30 --adj 3 --passes 2 --rounds 2 --band 8 --gmin 30".split())
+    one, t1 = run(x, lens, o)
+    o.range_rows = 4000
+    many, t2 = run(x, lens, o)
+    assert t1["ranges"] == 1 and t2["ranges"] > 4 and (one == many).all(), (t1["ranges"], t2["ranges"], (one != many).sum())
+    assert len(np.unique(one)) <= 200, len(np.unique(one))  # 150 families
+    print(f"selftest ok ({'GPU' if xp is not np else 'numpy'})")
+
+
+def main():
+    a = parser().parse_args()
     if not a.inp:
         return selftest()
-    names, x, lens = read(a.inp)
-    centre, ne, nok, t = run(xp.asarray(x), xp.asarray(lens), a.id, a.cov, a.alph, a.k, a.m, a.passes, a.rounds, a.adj, a.band, a.gmin)
-    centre = np.asarray(centre.get() if xp is not np else centre)
-    with open(a.out, "w") as f:
-        f.writelines(f"{names[c]}\t{names[i]}\n" for i, c in enumerate(centre))
-    dev = xp.cuda.runtime.getDeviceProperties(0)["name"].decode() if xp is not np else "CPU (numpy)"
-    print(f"{dev}: {len(names):,} pieces, {ne:,} edges scored, {nok:,} kept, {len(set(centre.tolist())):,} clusters; s "
-          + ", ".join(f"{k} {v:.1f}" for k, v in t.items()), flush=True)
+    import duckdb
+    t0 = now()
+    names, x, lens = read(a.inp, names=not a.keys)
+    ids = np.array(names) if names else duckdb.sql(
+        f"SELECT k FROM read_csv('{a.keys}', delim='\t', header=false, names=['k', 'o', 'l'])").fetchnumpy()["k"]
+    assert len(ids) == len(lens), f"{a.keys}: {len(ids)} entries, {len(lens)} sequences"
+    t_read = now() - t0
+    centre, t = run(x, lens, a)
+    n = len(lens)
+    o = np.lexsort([np.arange(n), np.arange(n) != centre, centre])  # by cluster, its representative first
+    tab = {"r": ids[centre[o]], "m": ids[o]}
+    duckdb.sql(f"COPY (SELECT * FROM tab) TO '{a.out}' (FORMAT csv, DELIMITER '\t', HEADER false, QUOTE '')")
+    devn = xp.cuda.runtime.getDeviceProperties(0)["name"].decode() if xp is not np else "CPU (numpy)"
+    print(f"{devn}: {n:,} pieces, {int(t.pop('edges')):,} edges scored, {int(t.pop('kept')):,} kept, "
+          f"{len(np.unique(centre)):,} clusters, {int(t.pop('ranges'))} hash ranges; s read {t_read:.1f}, "
+          + ", ".join(f"{k} {v:.1f}" if k != "gapped pairs" else f"{k} {int(v):,}" for k, v in t.items()), flush=True)
 
 
 if __name__ == "__main__":

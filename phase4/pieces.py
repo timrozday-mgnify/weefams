@@ -53,6 +53,9 @@ SHARD = "hash(protein_id * 2 + 1) % {n}"  # independent of the fraction's hash(p
 # Linclust at 30%: a 13-letter alphabet and 50 k-mers a sequence come within 2 points of cluster -s 4's reach, in linear
 # time (docs/weefams-pieces-hpc.md). Both parts of --alph-size: aa:13 alone is read as alphabet size 0.
 L13 = ["--alph-size", "aa:13,nucl:5", "-k", 7, "--kmer-per-seq", 50]
+# --rung30 gpuclust: explore/gpuclust.py at 30% (on the GPU if the node has one; docs/weefams-pieces-hpc.md)
+GPUCLUST = Path(__file__).resolve().parents[1] / "explore" / "gpuclust.py"
+G30 = ["--id", 0.3, "--alph", 13, "-k", 7, "-m", 50, "--adj", 3, "--passes", 2, "--rounds", 2, "--band", 8, "--gmin", 50]
 
 
 def du(d):
@@ -284,6 +287,15 @@ class Ladder:
             self.rm(w / "clu")
         return w / "prof"
 
+    def gpuclust(self, where, db, out):
+        """out: a clustering DB of db at 30% by gpuclust, through FASTA (convert2fasta keeps the index's order)."""
+        self.stage(f"fasta@{where}", ["mmseqs", "convert2fasta", db, f"{out}.faa"])
+        self.stage(f"gpuclust@{where}", [sys.executable, GPUCLUST, f"{out}.faa", f"{out}.tsv", "--keys",
+                                         f"{db}.index", *G30, "--cov", self.a.cov])
+        Path(f"{out}.faa").unlink(missing_ok=True)
+        self.stage(f"tsv2db@{where}", ["mmseqs", "tsv2db", f"{out}.tsv", out, "--output-dbtype", 6])
+        Path(f"{out}.tsv").unlink(missing_ok=True)
+
     def concat(self, where, parts, out):
         """Join databases with distinct keys into out, pairwise (each round halves the list)."""
         n = 0
@@ -345,9 +357,12 @@ class Ladder:
             for f in s.glob("in0*"):  # the pieces themselves; their headers and lookup stay (names)
                 if f.name in ("in0", "in0.index", "in0.dbtype") or f.name.startswith("in0.") and f.suffix.isdigit():
                     f.unlink()
-            how = ["cluster", "-s", a.s] if a.rung30 == "cluster" else ["linclust", *L13]
-            self.stage(f"cluster@s{k}", [*mm, how[0], s / "cons0", s / "clu1", s / "tmp", "--min-seq-id", 0.3,
-                                         *cov, *how[1:], "--compressed", 1, *th, *mem])
+            if a.rung30 == "gpuclust":
+                self.gpuclust(f"s{k}", s / "cons0", s / "clu1")
+            else:
+                how = ["cluster", "-s", a.s] if a.rung30 == "cluster" else ["linclust", *L13]
+                self.stage(f"cluster@s{k}", [*mm, how[0], s / "cons0", s / "clu1", s / "tmp", "--min-seq-id", 0.3,
+                                             *cov, *how[1:], "--compressed", 1, *th, *mem])
             self.rm(s / "tmp")
             self.stage(f"levels@s{k}r1", [*mm, "prefixid", s / "clu1", s / "r1.tsv", "--tsv", 1, *th])
             self.stage(f"owner@s{k}r1", [*me, "level", "--dir", d, "--tsv", s / "r1.tsv", "--owner",
@@ -372,8 +387,11 @@ class Ladder:
                                               d / "work" / f"reps{k}", "--subdb-mode", 0])
                     parts.append(d / "work" / f"reps{k}")
                 self.concat("join", parts, j / "reps")
-            self.stage("join@all", [*mm, "linclust", j / "reps", j / "clu", j / "tmp", "--min-seq-id", 0.3, *cov,
-                                    *L13, "--compressed", 1, *th, *mem])
+            if a.rung30 == "gpuclust":
+                self.gpuclust("join", j / "reps", j / "clu")
+            else:
+                self.stage("join@all", [*mm, "linclust", j / "reps", j / "clu", j / "tmp", "--min-seq-id", 0.3, *cov,
+                                        *L13, "--compressed", 1, *th, *mem])
             self.rm(j / "tmp")
             self.stage("levels@join", [*mm, "prefixid", j / "clu", j / "join.tsv", "--tsv", 1, *th])
             self.stage("owner@join", [*me, "level", "--dir", d, "--tsv", j / "join.tsv", "--owner",
@@ -572,8 +590,8 @@ def main():
     lad.add_argument("--join", action="store_true",
                      help="after the shards' 30%% rung, join their representatives across shards (13-letter Linclust at 30%%)")
     lad.add_argument("-s", default="4", help="the 30%% rung's sensitivity (--rung30 cluster)")
-    lad.add_argument("--rung30", choices=["cluster", "linclust"], default="cluster",
-                     help="the 30%% rung: cluster -s (prefilter grows faster than linear) or 13-letter Linclust (linear)")
+    lad.add_argument("--rung30", choices=["cluster", "linclust", "gpuclust"], default="cluster",
+                     help="the 30%% rung: cluster -s (prefilter grows faster than linear), 13-letter Linclust (linear), or gpuclust (linear, on the GPU if there is one; as cluster -s 4 on the pfam sample)")
     lad.add_argument("--search-s", default="5.7", help="the profile rounds' search sensitivity (its k-mer matches, and so its cost, grow with the targets)")
     lad.add_argument("--cov", type=float, default=0.6)
     lad.add_argument("--max-seqs", type=int, default=1000, help="prefilter hits kept per profile in a round")

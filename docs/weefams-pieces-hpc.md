@@ -425,10 +425,11 @@ CPU s for gpuclust is one thread of numpy on the Mac:
 | gpuclust 30%, 13 letters, k 7, m 50, ungapped only | 311,903 | 0.012 | 0.814 | 0.820 | 255 |
 | **gpuclust 30%, 13 letters, k 7, m 50, banded ±8** | **243,557** | **0.015** | **0.874** | **0.819** | 472 |
 | gpuclust 30%, 13 letters, k 6, m 40, banded ±8 | 272,118 | 0.015 | 0.850 | 0.819 | 468 |
+| **gpuclust 30%, as above with 2 hash passes** | **232,987** | **0.016** | **0.883** | **0.819** | 646 |
 
 The two gpuclust settings to use (in the script's docstring), both with `--adj 3 --rounds 2`:
 - 50%: `--id 0.5 -k 6 -m 40`;
-- 30%: `--id 0.3 --alph 13 -k 7 -m 50 --band 8 --gmin 50`.
+- 30%: `--id 0.3 --alph 13 -k 7 -m 50 --passes 2 --band 8 --gmin 50`.
 
 **What made the difference:**
 - **Seeding:**
@@ -441,11 +442,14 @@ The two gpuclust settings to use (in the script's docstring), both with `--adj 3
     it never aligned with.
   - Passing pairs score ≥ 69 ungapped (5th percentile), so the gate at 50 sends 3 M of the edges to the banded
     alignment.
-- **Result:** at 30% it sits between `cluster -s 4` and 13-letter Linclust (reach 0.874; 0.883 and 0.865), at the
-  same purity within 0.004. Every step is linear in the pieces: there is no prefilter to grow quadratically.
+- **A second hash pass** (more seeds per piece) brings 30% level with `cluster -s 4`: reach 0.883 for both, 2%
+  fewer clusters, purity 0.002 lower, for 37% more time. With one pass it sits between `cluster -s 4` and 13-letter
+  Linclust (0.874).
+- Every step is linear in the pieces: there is no prefilter to grow quadratically.
 
 **Where the time goes:**
-- At 30%, 90% of the 472 s is scoring, mostly the 3 M banded alignments (~1,700 cells each, ~5 × 10⁹ cells).
+- At 30% (two passes), 88% of the 646 s is scoring: 9.6 × 10⁷ edges ungapped, then 3.8 M banded alignments
+  (~1,700 cells each, ~6 × 10⁹ cells).
 - At 50%, 70% is scoring and 28% the k-mers and their sort.
 - Both are dense arithmetic over fixed-size arrays: the work a GPU does at 10–100× a CPU core. The GPU times are
   still to be measured (Steps, 7).
@@ -453,7 +457,7 @@ The two gpuclust settings to use (in the script's docstring), both with `--adj 3
 **Even on CPUs it is linear.** Per full shard (7.9 × 10⁸ pieces, × 1.5 for HPC cores, one numpy thread per
 hash-range bucket):
 - 50%: ~80 CPU-h, against Linclust's ~38;
-- 30%: ~290 CPU-h, against 180–2,000 for `cluster` and ~370 for 13-letter Linclust.
+- 30% (two passes): ~400 CPU-h, against 180–2,000 for `cluster` and ~370 for 13-letter Linclust.
 
 So it is also the CPU fallback for the 30% rung.
 
@@ -476,30 +480,44 @@ Per task, where each should run:
 2. **Fuse the alignment kernels if launches dominate.** The banded alignment is about 40 small kernels per cell
    column. One `cupy.RawKernel` per pair batch (a thread per pair, the band in registers) is the upgrade; the numpy
    code is its test oracle.
-3. **Out-of-core by hash range** (the code holds everything on one device now):
-   - A shard's 30% input, about 7.4 × 10⁸ consensus pieces × 50 k-mers, is ~4 × 10¹⁰ k-mer rows, ~600 GB.
-   - Groups never cross hash ranges. So:
-     - one pass records each piece's m-th lowest hash (6 GB);
-     - then, per range, the k-mers are recomputed from the sequences in host RAM (74 GB), and those in range and
-       under the piece's cutoff are sorted, linked and scored on the GPU;
-     - only the passing edges are kept, a few per piece, ~10¹⁰ pairs in host RAM.
-   - The cover runs over those, chunked on the GPU or in numpy on the host. No temporary disk.
-   - The same split runs numpy buckets in parallel across a CPU node's cores, for the fallback.
-4. **Into `pieces.py`:**
-   - `--rung30 gpu` (and later `--rung50 gpu`) call gpuclust and write the same (representative, member) TSV, so
-     `level`, `compose` and the join are unchanged.
-   - For the consensus step, MMseqs2's `tsv2db` turns the 50% TSV back into a clustering DB.
-   - The image gains CuPy (`pip install "cupy-cuda12x[ctk]"`: the CUDA runtime as wheels, no toolkit); one image
-     then serves both kinds of job.
-   - The `pieces30` shard job asks for one GPU and the node's cores; the join likewise.
+3. **Out-of-core by hash range: done** (`--range-rows`, 2026-12-07).
+   - The sequences stay in host RAM; only chunks go to the device.
+   - Each pass first records every piece's m-th lowest hash. Then, one hash range at a time, the k-mers are
+     recomputed from the sequences, and those in range and under the piece's cutoff are sorted, linked and scored
+     on the device.
+   - Groups never cross ranges, so the result doesn't depend on the number of ranges: the self-test checks that 1
+     and 14 ranges give the same clusters, and so did the pfam sample with 1 and 17 ranges.
+   - Only the passing pairs are kept, on the host, and the cover runs there in numpy. A shard then needs about 100 B
+     a sequence of host RAM (about twice that while reading the FASTA), plus the passing pairs.
+   - The device holds `--range-rows` k-mers (default 5 × 10⁷) and their edges: a few GB, so a 16 GB card is enough;
+     2 × 10⁷ for safety on one.
+   - The same code without a GPU is the CPU fallback, one numpy thread. ponytail: hash ranges in parallel processes
+     if the CPU path is ever the one used.
+   - **Measured on the 30% sample** (two passes, two rounds), 1 range against 17:
+     - identical clusters (233,041; 232,987 before the change, from k-mers tied at a piece's cutoff now all kept);
+     - 13% more edges scored with 17 ranges, but 2.3× the banded alignments and 1.9× the scoring time.
+   - **Why:** an edge is deduplicated within its range only. A homologous pair that needs gaps shares several
+     k-mers, and with many ranges it is aligned once per range it falls in.
+   - At full scale, with ~1,500 ranges a shard, that factor tends to the number of k-mers such a pair shares,
+     perhaps 5–10× on the banded step.
+   - **Upgrade if the benchmark shows it:** before the banded step, drop the pairs already accepted (a sorted host
+     array, searched per range).
+4. **Into `pieces.py`: done** (`--rung30 gpuclust`, `RUNG30=gpuclust` in `pieces30/run.sh`).
+   - Each shard's 30% rung and the cross-shard join go through gpuclust:
+     - `convert2fasta` exports the DB (it keeps the `.index` order);
+     - `gpuclust --keys DB.index` writes keys;
+     - `tsv2db` makes the clustering DB that the rest reads unchanged.
+   - The image has CuPy 14.2 with only the CUDA runtime and NVRTC (the kernel compiler) as wheels. It runs with
+     `apptainer exec --nv`, and falls back to numpy on a node without a GPU.
+   - `pieces30` then asks Slurm for a GPU (`GRES`, default `gpu:1`) for the shard and final jobs.
+   - The 50% rung stays MMseqs2 Linclust: it is cheap and linear already.
 5. **Try dropping the consensus.** Running the 30% rung on the 50% centres would put every heavy step on the GPU.
    Test it on the pfam sample first: the consensus may be what lifts reach.
 6. **Validate at a pilot fraction:**
-   - Run `pieces30` at the same `FRAC` with `RUNG30=cluster` and with `RUNG30=gpu`.
+   - Run `pieces30` at the same `FRAC` with `RUNG30=cluster` and with `RUNG30=gpuclust`.
    - Compare the costs from `stages*.tsv`.
    - Check quality on the pfam subset, where Pfam scores it.
-7. **Close the last 0.9 points of reach, if it matters,** with a second hash pass at 30% (`--passes 2`) or a wider
-   band.
+7. ~~Close the last 0.9 points of reach~~: done, with two hash passes (reach 0.883, as `cluster -s 4`).
 
 **Rough full-scale estimate, to be replaced by item 1's numbers:**
 - Per shard, the 30% rung is:
@@ -550,7 +568,7 @@ The pieces clustered to 30%, for weefams, with no profile rounds. Their search g
    - `createdb`, Linclust 50%, the consensus representatives;
    - the 30% rung: `RUNG30=cluster` (`cluster -s 4`) or `RUNG30=linclust` (13-letter Linclust: linear, 2 points
      less reach);
-   - later `RUNG30=gpu` (gpuclust, below).
+   - or `RUNG30=gpuclust` (explore/gpuclust.py on a GPU: linear, as `cluster -s 4` on the pfam sample).
 3. **final:**
    - joins every shard's 30% representatives with 13-letter Linclust at 30%;
    - writes `clusters.tsv.gz` (representative, member, the members `MGYP<12 digits>_<start>`). This is the weefams
@@ -563,10 +581,15 @@ The test used the pfam sample at a fraction of 0.08 (1.5 M pieces), on the lapto
 | 1 shard | 234,396 | 0.880 | 0.809 | 1,038 | 1.66 |
 | 4 shards, no join | 368,796 | 0.787 | 0.821 | 1,047 | 0.66 |
 | 4 shards and the join (run as chop, shards 0–3, final) | 236,655 | 0.881 | 0.813 | 1,470 | 0.92 |
+| the same with `--rung30 gpuclust` (numpy here: no GPU) | 224,862 | 0.889 | 0.811 | 2,646 | 0.66 |
 | 1 shard and the join | 92,007 | 0.964 | 0.748 | 1,176 | 1.66 |
 
 - **The join restores what sharding loses:** 4 shards and the join match 1 shard.
 - **Joining an unsharded run over-merges** (purity 0.748), so `--join` is for sharded runs only.
+- **`--rung30 gpuclust` works end to end,** shards and join alike: 5% fewer clusters, reach 0.889 against 0.881,
+  purity 0.002 lower.
+  - On one numpy thread it costs ~450 s a shard, against 167 CPU-s for `cluster -s 4` at this size. On CPUs it
+    pays only where `cluster` grows quadratically; the GPU is for the rest.
 
 **Timings per job at full scale** (8 shards; the real-sample costs, × 1.5 for HPC cores):
 
@@ -620,13 +643,13 @@ Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs 
    RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv FRAC=0.00390625 OUT=f0.00390625 bash run.sh   # a trial
    RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv bash run.sh                                     # full
    ```
-   `RUNG30=linclust` makes the 30% rung linear on CPUs, if the trial's `cluster` stage grows too fast. A
+   `RUNG30=linclust` makes the 30% rung linear on CPUs, if the trial's `cluster` stage grows too fast;
+   `RUNG30=gpuclust` makes it linear on GPUs (the shard and final jobs ask for `GRES`, default `gpu:1`). A
    `No datafile ... clu_step0` failure in `cluster` has passed on resubmission.
 8. **The GPU clusterer's benchmark** (`gpuclust/`; "A clusterer of our own for the GPU"):
-   - Once, in `<base>/weefams_runs/weefams/`:
-     - `apptainer pull cupy.sif docker://cupy/cupy:v13.6.0`;
-     - copy `pieces.faa` and `cons0.faa` from the laptop's `data/review/gpuclust/` to `inputs/gpuclust/`;
-     - copy `hpc/weefams/gpuclust/` from the repository.
+   - Once, after step 2 (the image has CuPy in it): copy `pieces.faa` and `cons0.faa` from the laptop's
+     `data/review/gpuclust/` to `<base>/weefams_runs/weefams/inputs/gpuclust/`, and `hpc/weefams/gpuclust/` from the
+     repository to the runs directory.
    - Then:
      ```bash
      cd weefams/gpuclust && sbatch run.sh                    # any GPU
@@ -636,7 +659,7 @@ Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs 
    - The log gives:
      - the GPU;
      - the self-test;
-     - for each run, the clusters (the Mac's numpy gave 476,589 at 50% and 243,557 at 30%) and wall seconds per
+     - for each run, the clusters (the Mac's numpy gave 476,604 at 50% and 233,041 at 30%) and wall seconds per
        stage.
    - Bring the log back: it settles items 1–2 of "GPU 30% clusters for all of MGnify".
 

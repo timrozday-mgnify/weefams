@@ -3,6 +3,7 @@
 !container/requirements.txt
 !phase4/*.py
 !explore/propose*.py
+!explore/gpuclust.py
 !segjoin/Cargo.toml
 !segjoin/Cargo.lock
 !segjoin/src/
