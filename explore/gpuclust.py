@@ -284,6 +284,24 @@ def cover(n, u, v, rank):
     return centre
 
 
+def seen(chunks, keys):
+    """Which keys are in any of the sorted chunks."""
+    hit = np.zeros(len(keys), bool)
+    for c in chunks:
+        if len(c):
+            i = np.minimum(np.searchsorted(c, keys), len(c) - 1)
+            hit |= c[i] == keys
+    return hit
+
+
+def add(chunks, keys):
+    """Add keys to the sorted, unique chunks; merging while the newest is the larger keeps about log2(additions)."""
+    chunks.append(np.unique(keys))
+    while len(chunks) > 1 and len(chunks[-1]) >= len(chunks[-2]):
+        b = chunks.pop()
+        chunks[-1] = np.union1d(chunks[-1], b)
+
+
 def run(x, lens, o):
     """rounds > 1: cluster the centres again with new hash seeds, and compose."""
     t = defaultdict(float)
@@ -299,7 +317,7 @@ def run1(x, lens, o, seed, t, chunk=1 << 18):
     n = len(lens)
     R = max(1, int(-(-n * o.m * o.passes // o.range_rows)))  # hash ranges
     t["ranges"] = max(t["ranges"], R)
-    pairs, cut = [], [np.empty(n, np.uint64) for _ in range(o.passes)]
+    acc, tried, cut = [], [], [np.empty(n, np.uint64) for _ in range(o.passes)]  # pairs accepted; edges banded
     t0 = now()
     for p in range(o.passes):  # each piece's m-th lowest hash: its k-mers in the pass are those at or under it
         for a in range(0, n, chunk):
@@ -322,8 +340,8 @@ def run1(x, lens, o, seed, t, chunk=1 << 18):
                 P.append((i + a).astype(xp.int32)), Q.append(j.astype(xp.int32)), Hs.append(h[i, j]), Ls.append(lc[i])
             E.append(edges(*(xp.concatenate(v) for v in (P, Q, Hs, Ls)), o.adj))
             del P, Q, Hs, Ls
-        # ponytail: an edge found through two different k-mers in two ranges is scored in both (the pairs are deduped
-        # after scoring); a global dedup of scored edges if that duplication shows at scale
+        # ponytail: an edge found through different k-mers in two ranges is scored ungapped in both (the banded step
+        # skips the pairs accepted already); a global dedup of scored edges if the ungapped repeats show at scale
         mem, cen, dg = dedup(*(xp.concatenate([e[i] for e in E]) for i in range(3)))
         del E
         t["kmers+edges"] += now() - t0
@@ -334,15 +352,25 @@ def run1(x, lens, o, seed, t, chunk=1 << 18):
         lm, lc = gather(x, lens, mem)[1], gather(x, lens, cen)[1]
         for nn, ii in ((sl, si), (ol, oi)):  # the best segment, or the whole overlap, passes
             ok |= (nn >= o.cov * lm) & (nn >= o.cov * lc) & (ii >= o.id * nn) & (nn > 0)
+        key = xp.minimum(mem, cen).astype(xp.int64) * n + xp.maximum(mem, cen)
         if o.band:  # the rest with an ungapped segment of score >= gmin: banded gapped alignment
             g = xp.flatnonzero(~ok & (sc >= o.gmin))
+            # but not the pairs accepted already (in an earlier range, or here on another diagonal), nor the edges
+            # banded already in an earlier range (the same edge through another k-mer): the result is unchanged.
+            # ponytail: the edge key wraps past ~3e8 pieces (a full shard: a few edges a shard wrongly skipped)
+            gm, gc, gd = (host(v[g]).astype(np.uint64) for v in (mem, cen, dg))
+            ek = (gm * np.uint64(n) + gc) * np.uint64(199) + (gd + np.uint64(99))
+            new = ~seen(acc + [np.unique(host(key[ok]))], host(key[g])) & ~seen(tried, ek)
+            add(tried, ek[new])
+            t["gapped skipped"] += int((~new).sum())
+            g = g[dev(new)]
             ms, cs, idn, col = banded(x, lens, mem[g], cen[g], dg[g], o.band)
             ok[g] = (ms >= o.cov * lm[g]) & (cs >= o.cov * lc[g]) & (idn >= o.id * col)
             t["gapped pairs"] += len(g)
-        pairs.append(host(xp.minimum(mem[ok], cen[ok]).astype(xp.int64) * n + xp.maximum(mem[ok], cen[ok])))
+        add(acc, host(key[ok]))
         t["score"] += now() - t0
     t0 = now()
-    pair = np.unique(np.concatenate(pairs))
+    pair = np.unique(np.concatenate(acc)) if acc else np.zeros(0, np.int64)
     u, v = pair // n, pair % n
     t["kept"] += len(pair)
     deg = np.bincount(u, minlength=n) + np.bincount(v, minlength=n)
@@ -405,6 +433,12 @@ def selftest():
     o.range_rows = 4000
     many, t2 = run(x, lens, o)
     assert t1["ranges"] == 1 and t2["ranges"] > 4 and (one == many).all(), (t1["ranges"], t2["ranges"], (one != many).sum())
+    assert t2["gapped skipped"] > 0, dict(t2)
+    assert seen([np.array([2, 5, 9])], np.array([1, 5, 9, 10])).tolist() == [False, True, True, False]
+    ch = []
+    for k in range(1, 9):
+        add(ch, np.array([k, k + 100]))
+    assert len(ch) == 1 and ch[0].tolist() == [*range(1, 9), *range(101, 109)], ch
     assert len(np.unique(one)) <= 200, len(np.unique(one))  # 150 families
     print(f"selftest ok ({'GPU' if xp is not np else 'numpy'})")
 
@@ -428,7 +462,7 @@ def main():
     devn = xp.cuda.runtime.getDeviceProperties(0)["name"].decode() if xp is not np else "CPU (numpy)"
     print(f"{devn}: {n:,} pieces, {int(t.pop('edges')):,} edges scored, {int(t.pop('kept')):,} kept, "
           f"{len(np.unique(centre)):,} clusters, {int(t.pop('ranges'))} hash ranges; s read {t_read:.1f}, "
-          + ", ".join(f"{k} {v:.1f}" if k != "gapped pairs" else f"{k} {int(v):,}" for k, v in t.items()), flush=True)
+          + ", ".join(f"{k} {v:.1f}" if not k.startswith("gapped") else f"{k} {int(v):,}" for k, v in t.items()), flush=True)
 
 
 if __name__ == "__main__":

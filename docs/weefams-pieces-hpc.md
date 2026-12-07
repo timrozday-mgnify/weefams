@@ -493,15 +493,23 @@ Per task, where each should run:
      2 × 10⁷ for safety on one.
    - The same code without a GPU is the CPU fallback, one numpy thread. ponytail: hash ranges in parallel processes
      if the CPU path is ever the one used.
-   - **Measured on the 30% sample** (two passes, two rounds), 1 range against 17:
-     - identical clusters (233,041; 232,987 before the change, from k-mers tied at a piece's cutoff now all kept);
-     - 13% more edges scored with 17 ranges, but 2.3× the banded alignments and 1.9× the scoring time.
-   - **Why:** an edge is deduplicated within its range only. A homologous pair that needs gaps shares several
-     k-mers, and with many ranges it is aligned once per range it falls in.
-   - At full scale, with ~1,500 ranges a shard, that factor tends to the number of k-mers such a pair shares,
-     perhaps 5–10× on the banded step.
-   - **Upgrade if the benchmark shows it:** before the banded step, drop the pairs already accepted (a sorted host
-     array, searched per range).
+   - **Measured on the 30% sample** (two passes, two rounds), 1 range against 17: identical clusters (233,041;
+     232,987 before the change, from k-mers tied at a piece's cutoff now all kept).
+   - **Repeats across ranges:** an edge is deduplicated only within its range, so one reached through k-mers in
+     several ranges is scored in each. 17 ranges scored 13% more edges ungapped, and at first 2.3× the banded
+     alignments (1.9× the scoring time).
+   - **Fixed for the banded step:** before it, each range skips:
+     - the pairs already accepted;
+     - the edges (member, centre, diagonal) already banded in an earlier range.
+
+     Both are kept on the host as a few sorted arrays. 17 ranges then band 3.74 M edges against 1 range's 3.75 M,
+     and score in 637 s against 600 s, with identical clusters.
+   - **What that costs:**
+     - The banded edges' keys take ~60 B a sequence of host RAM (~45 GB a full shard).
+     - The edge key is exact up to ~3 × 10⁸ pieces. On a full shard it wraps, and a few edges a shard may be
+       skipped by mistake.
+     - The ungapped repeats remain: +13% here, more with many ranges. Recording every ungapped edge would take
+       ~1.5 KB a sequence, so that waits for the benchmark.
 4. **Into `pieces.py`: done** (`--rung30 gpuclust`, `RUNG30=gpuclust` in `pieces30/run.sh`).
    - Each shard's 30% rung and the cross-shard join go through gpuclust:
      - `convert2fasta` exports the DB (it keeps the `.index` order);
