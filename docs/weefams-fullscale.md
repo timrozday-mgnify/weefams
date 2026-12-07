@@ -21,6 +21,8 @@ proteins, joins windows that share proteins into candidates, builds and tests ea
 This is `weefams.nf` as it stands.
 
 ```
+ 0. Seeds           proteins cut into pieces (100 aa every 50) -> 30% clusters of pieces (docs/weefams-pieces.md)
+                                    |
  A. Ladder          rung(clusters >= 1000) -> rung(>= 100) -> ... -> rung(>= 3)
     (generate)        each: weefams + provisional; proteins its accepted weefams cover are skipped by the next
                                     |
@@ -30,9 +32,29 @@ This is `weefams.nf` as it stands.
  C. Select          local, from B's tables: recall threshold, tiling, chains -> the release set and its report
 ```
 
+## 0. The seeds: 30% clusters of pieces
+
+The ladder's initial clusters are 30% clusters of protein pieces, not MGnify's whole-protein 30% clusters
+(`docs/weefams-pieces.md`). A whole-protein cluster holds one domain architecture, so a domain's copies were spread
+over many mixed clusters: on pfam m25, 97% of weefams of one domain came from different initial profiles (R3, R4).
+- **Pieces:** each protein (an MGnify90 representative) cut into 100 residues every 50, the last piece ending at the
+  protein's end; a protein under 100 aa is one piece. A piece is named `<protein>_<start>` (0-based).
+- **Clustering:** 30% identity, coverage 0.6 of both. Coverage stays above 0.5, so neighbouring pieces of one protein
+  (which overlap by half) never chain one domain into the next. `weefams-pieces.md` compares the ways to make it: a
+  single DIAMOND clustering, or the MMseqs2 ladder with profile rounds, which joins copies of a region 3× as often.
+- **What it changes downstream:**
+  - 90% of the sample's Pfam domains reach a cluster of ≥ 5, against 64% for whole proteins, and the clusters are
+    purer (0.83 against 0.67).
+  - `min_members` counts pieces of representatives.
+  - An initial profile is about 100 columns: 3 windows at `SEG_W` 50.
+  - PEXTRACT cuts each member's piece from its protein before PBUILD aligns it (`profile-clusters` reads piece
+    members by their name).
+- **It still doesn't join a family.** Two copies of one region share a piece cluster 1–4% of the time. The search,
+  the vertical tree and Stage B do the joining, as before; pieces give them more seeds, and purer ones.
+
 ## A. The ladder (generate)
 
-Each rung runs on the 30% clusters with at least m members not yet covered. The rungs go from m ≥ 1,000 down to
+Each rung runs on the piece clusters with at least m members not yet covered. The rungs go from m ≥ 1,000 down to
 m ≥ 3, and each is sized by its search cost.
 
 - **As now:**
@@ -41,9 +63,13 @@ m ≥ 3, and each is sized by its search cost.
   - the vertical tree: k 1,000, `vov` 0.75, cut 0.95;
   - WBUILD's self-recall test at the 10⁹ cut, with weak merges compared with their children (`MERGE_CMP` 0.8);
   - TILE.
-- **Exclusion counts accepted weefams only.**
+- **Exclusion counts accepted weefams only, per protein.**
   - COVERED takes only the occurrences of windows inside accepted weefams, so it no longer drops proteins that no
     weefam matches. Before, that lost 9% of dark's proteins by m3.
+  - A protein is left out once accepted weefams cover ≥ `cover` of it, and with it all its pieces. A partly covered
+    protein keeps all its pieces, its covered ones too, so a later rung may rebuild a region already covered; TILE and
+    Stage B absorb that redundancy. Exclusion per piece would save the cost (`weefams-pieces.md`, "Fewer pieces");
+    it is not built.
   - Provisional weefams never count, so a weak model can't remove proteins.
 - **Provisional weefams are written, not discarded:** `weefams.provisional.hmm` and their rows in `weefams.tsv`.
   - Near-misses: built and rejected, with recall 0.2–0.5.
@@ -135,7 +161,10 @@ release:
 4. **TILE keeps `tile_hits.npz`.** In a directory holding it (with `tile_plan.npz`, `weefams.hmm` and
    `weefams.tsv`), `stages.py tile --miss f` decides again without searching. On pfam m25 that took 16 s against
    2.4 min, and at `--miss` 0.05 it kept 64,770 against 55,603.
-5. **Image 0.14** carries all of this, with TILE and `MERGE_CMP`; `propose/run.sh` no longer binds the repository's
+5. **Piece members:** `profile-clusters` takes a member named `<protein>_<start>` as that protein's piece (`--piece`,
+   100); its protein's number stands for it in the exclusion and the sample. PEXTRACT cuts the piece, so PBUILD
+   aligns pieces. Whole-protein names work as before. Not in an image yet (the next after 0.15).
+6. **Image 0.14** carries 1–4, with TILE and `MERGE_CMP`; `propose/run.sh` no longer binds the repository's
    report scripts. `vov/run.sh` stays on 0.13, the image its rungs ran on.
 
 Stage B is then:
@@ -144,9 +173,14 @@ Stage B is then:
 
 ## Before full scale: R7, the whole process on the subsets
 
-Run A then B on the dark and pfam subsets: each is a few CPU-hours, except pfam's search. Then read:
+Make piece clusters of the dark and pfam subsets (stage 0), then run A then B on them: each is a few CPU-hours,
+except pfam's search. The first R7 attempt, on whole-protein clusters, gave B about 1.15 M profiles on dark,
+more than kfpfam's index takes in one chunk; `recruit/run.sh` now makes one chunk per 50,000.
+Then read:
 
-- **Cost:** B's search against the ladder's, at `--sample` 1, 0.2 and 0.05.
+- **Seeds:** the ladder on piece clusters against R1–R6's on whole-protein clusters: weefams per Pfam family
+  (redundancy), purity, proteins and residues matched, and cost.
+- **Cost:** B's search against the ladder's, at `--sample` 1, 0.2 and 0.05, and B's profile count by kind.
 - **Recruitment:** provisional weefams that pass in B, by kind (near-miss, untestable small), and the proteins they
   add.
 - **Merging:** A weefams joined in B, and their Pfam purity. Joined weefams must stay within one family.
@@ -160,5 +194,6 @@ per 10⁶ weefams, against an estimated 10⁶–3 × 10⁷ weefams at full scale
 weefams-hierarchy.md ("Scaling to full scale") scales linearly and in parallel; WCOLLECT's joined
 `weefams.chain.npz` (for CHAIN and COVERED) is still made in one process.
 
-R7 settles the two settings full scale needs: B's sample fraction and the number of B rounds. Everything else is
+R7 settles the settings full scale needs: B's sample fraction, the number of B rounds, and whether the provisional
+weefams are worth what they add to B's search. Everything else is
 already measured or post-processed.

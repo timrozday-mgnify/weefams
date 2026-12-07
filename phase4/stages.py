@@ -1178,7 +1178,9 @@ def profile_clusters(a):
     """One pass over a cluster table (representative, member: MMseqs2 createtsv's two columns, a cluster's rows
     together; plain or gzip). A cluster of >= a.min_members members outside a.exclude becomes an initial profile,
     from its a.max_members members of lowest name hash. Writes pclusters.tsv and pmembers.npy (member number, cluster
-    index; sorted by number)."""
+    index, first residue and length of its piece; sorted by number).
+    A member named <protein>_<start> is a piece: residues start (0-based) to start + a.piece of the protein, as
+    explore/piece_cluster.py cuts them. Its protein's number, hash and exclusion stand for it (length 0: whole)."""
     import gzip
     from array import array
     out = Path(a.out)
@@ -1187,7 +1189,7 @@ def profile_clusters(a):
     # a.sample: only members shard-proteins keeps (in_sample's hash, the same as name_hash), so that a trial's
     # cluster sizes are its own. ids and ks as 8-byte arrays: hundreds of millions of members as Python ints is 30+ GB
     below = None if getattr(a, "sample", None) is None else a.sample * 2.0 ** 64
-    rows, ids, ks, seen = [], array("q"), array("q"), set()
+    rows, ids, ks, los, ns, seen = [], array("q"), array("q"), array("q"), array("q"), set()
     n_clusters = n_proteins = 0
 
     def done(rep, members):
@@ -1199,19 +1201,21 @@ def profile_clusters(a):
         if rep in seen:
             sys.exit(f"{a.clusters}: {rep}'s rows are not together; sort it by its first column")
         seen.add(rep)
-        hm = [(name_hash(m), m) for m in members]
+        hm = [(name_hash(m.split("_", 1)[0]), m) for m in members]
         if below is not None:
             hm = [x for x in hm if x[0] < below]
             if len(hm) < a.min_members:
                 return
-        num = np.array([mgyp(m) for _, m in hm], np.int64)
+        num = np.array([mgyp(m.split("_", 1)[0]) for _, m in hm], np.int64)
         left = [x for x, e in zip(hm, excluded(bitmap, num)) if not e]
         if len(left) < a.min_members:
             return
         pick = sorted(left)[:a.max_members]
         k = len(rows)
         rows.append((k, rep, len(members), len(left), len(pick)))
-        ids.extend(mgyp(m) for _, m in pick)
+        for _, m in pick:
+            prot, _, start = m.partition("_")
+            ids.append(mgyp(prot)), los.append(int(start or 0)), ns.append(a.piece if start else 0)
         ks.extend([k] * len(pick))
 
     rep, members = None, []
@@ -1227,8 +1231,9 @@ def profile_clusters(a):
         done(rep, members)
     ids, ks = np.frombuffer(ids, np.int64), np.frombuffer(ks, np.int64)
     order = np.argsort(ids, kind="stable")
-    pm = np.empty(len(ids), [("id", np.int64), ("k", np.int64)])
+    pm = np.empty(len(ids), [("id", np.int64), ("k", np.int64), ("lo", np.int64), ("n", np.int64)])
     pm["id"], pm["k"] = ids[order], ks[order]
+    pm["lo"], pm["n"] = np.frombuffer(los, np.int64)[order], np.frombuffer(ns, np.int64)[order]
     np.save(out / "pmembers.npy", pm)
     with open(out / "pclusters.tsv", "w") as g:
         g.write("k\trep\tmembers\tremaining\tused\n")
@@ -1238,17 +1243,17 @@ def profile_clusters(a):
 
 
 def profile_extract(a):
-    """This shard's sequences of the chosen members, by build batch (cluster index mod a.of)."""
+    """This shard's sequences of the chosen members, by build batch (cluster index mod a.of); a piece cut from its
+    protein (a protein may have several, in one cluster or several)."""
     d = Path(a.dir)
     sh = json.load(open(d / "proteins.json"))["shards"][a.shard]
     pm = np.load(d / "pmembers.npy")
     per = [[] for _ in range(a.of)]
     for name, seq in read_fasta(d / sh["path"]):
         name = name[1:].split(None, 1)[0]
-        i = np.searchsorted(pm["id"], mgyp(name))
-        if i < len(pm) and pm["id"][i] == mgyp(name):
-            k = int(pm["k"][i])
-            per[k % a.of].append((k, name, seq))
+        i, j = np.searchsorted(pm["id"], mgyp(name), "left"), np.searchsorted(pm["id"], mgyp(name), "right")
+        for k, lo, n in pm[["k", "lo", "n"]][i:j].tolist():
+            per[k % a.of].append((k, f"{name}_{lo}" if n else name, seq[lo:lo + n] if n else seq))
     for b, rows in enumerate(per):
         pickle.dump(rows, open(d / f"pmem_{a.shard}_{b}.pkl", "wb"))
     print(f"profile-extract s{a.shard}: {sum(map(len, per)):,} members")
@@ -1362,6 +1367,7 @@ def main():
     p.add_argument("--clusters", required=True, help="representative, member: two columns, a cluster's rows together")
     p.add_argument("--min-members", type=int, required=True)
     p.add_argument("--max-members", type=int, default=500)
+    p.add_argument("--piece", type=int, default=100, help="length of a piece member (<protein>_<start>)")
     p.add_argument("--sample", type=float, help="count only members shard-proteins --sample keeps")
     p.add_argument("--exclude")
     p.add_argument("--out", required=True)
