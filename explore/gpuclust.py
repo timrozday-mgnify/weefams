@@ -11,7 +11,8 @@
    other node joins its best-ranked centre neighbour. --rounds 2 clusters the centres again with new seeds (as
    Linclust's second k-mer pass over its representatives) and composes the two.
 
-Out of core: the sequences stay in host RAM and only chunks go to the device. The k-mers are taken one hash range at
+Out of core: the sequences go to the device if they fit (with 16 GB to spare), else stay in host RAM and only
+chunks go to the device. The k-mers are taken one hash range at
 a time (a group of equal k-mers never spans two), recomputed from the sequences for each range, so the device holds
 at most --range-rows k-mers and their edges; only the edges that pass are kept, on the host, and the cover runs there.
 The result doesn't depend on the number of ranges (the self-test checks it).
@@ -164,9 +165,9 @@ def dedup(m, c, d):
 
 
 def gather(x, lens, idx):
-    """Rows of the host's sequences for device indices, on the device."""
-    i = host(idx)
-    return dev(x[i]), dev(lens[i])
+    """Rows of the sequences (on the host, or already on the device) and their lengths (on the device) for device
+    indices, on the device."""
+    return (dev(x[host(idx)]) if isinstance(x, np.ndarray) else x[idx]), lens[idx]
 
 
 def score(x, lens, mem, cen, diag, chunk=1 << 20):
@@ -182,13 +183,13 @@ def score(x, lens, mem, cen, diag, chunk=1 << 20):
         j = i + d
         ok = (i < lm[:, None]) & (j >= 0) & (j < lc[:, None])
         xc = xp.take_along_axis(xc, xp.clip(j, 0, L - 1), 1)
-        s = xp.where(ok, s62[xm, xc], -100).astype(xp.int32)
+        s = xp.ascontiguousarray(xp.where(ok, s62[xm, xc], -100).astype(xp.int32).T)  # column t contiguous: s[t]
         idn = xp.cumsum(ok & (xm == xc), 1, dtype=xp.int32)
         idn = xp.concatenate([xp.zeros((n, 1), xp.int32), idn], 1)
         cur, st = xp.zeros(n, xp.int32), xp.zeros(n, xp.int32)
         best, bs, be = cur.copy(), st.copy(), st.copy()
         for t in range(L):  # Kadane along the diagonal, all edges at once
-            cur = cur + s[:, t]
+            cur = cur + s[t]
             reset = cur <= 0
             cur = xp.where(reset, 0, cur)
             st = xp.where(reset, t + 1, st)
@@ -318,10 +319,17 @@ def run1(x, lens, o, seed, t, chunk=1 << 18):
     R = max(1, int(-(-n * o.m * o.passes // o.range_rows)))  # hash ranges
     t["ranges"] = max(t["ranges"], R)
     acc, tried, cut = [], [], [np.empty(n, np.uint64) for _ in range(o.passes)]  # pairs accepted; edges banded
+    # the sequences on the device if they fit with room to spare for a range's k-mers, edges and scoring chunks;
+    # otherwise rows are gathered on the host for each chunk of edges. The lengths are always on the device.
+    # ponytail: a fixed 16 GB margin, measured to need ~5 GB at --range-rows 5e7
+    if xp is not np and x.nbytes < xp.cuda.Device().mem_info[0] - (16 << 30):
+        x = dev(x)
+    t["sequences on device"] = max(t["sequences on device"], int(not isinstance(x, np.ndarray)))
+    dl = dev(lens)
     t0 = now()
     for p in range(o.passes):  # each piece's m-th lowest hash: its k-mers in the pass are those at or under it
         for a in range(0, n, chunk):
-            h = xp.sort(hashes(dev(x[a:a + chunk]), dev(lens[a:a + chunk]), o.alph, o.k, seed + p), 1)
+            h = xp.sort(hashes(dev(x[a:a + chunk]), dl[a:a + chunk], o.alph, o.k, seed + p), 1)
             cut[p][a:a + chunk] = host(h[:, min(o.m, h.shape[1]) - 1])
     t["kmers+edges"] += now() - t0
     for r in range(R):  # the range of a k-mer is by the first pass's hash, so a k-mer is in one range in every pass
@@ -330,7 +338,7 @@ def run1(x, lens, o, seed, t, chunk=1 << 18):
         for p in range(o.passes):
             P, Q, Hs, Ls = [], [], [], []
             for a in range(0, n, chunk):
-                xc, lc = dev(x[a:a + chunk]), dev(lens[a:a + chunk])
+                xc, lc = dev(x[a:a + chunk]), dl[a:a + chunk]
                 h = hashes(xc, lc, o.alph, o.k, seed + p)
                 sel = (h <= dev(cut[p][a:a + chunk])[:, None]) & (h != MAXH)
                 if R > 1:
@@ -348,8 +356,8 @@ def run1(x, lens, o, seed, t, chunk=1 << 18):
         t0 = now()
         t["edges"] += len(mem)
         ok = xp.zeros(len(mem), bool)
-        sl, si, ol, oi, sc = score(x, lens, mem, cen, dg)
-        lm, lc = gather(x, lens, mem)[1], gather(x, lens, cen)[1]
+        sl, si, ol, oi, sc = score(x, dl, mem, cen, dg)
+        lm, lc = dl[mem], dl[cen]
         for nn, ii in ((sl, si), (ol, oi)):  # the best segment, or the whole overlap, passes
             ok |= (nn >= o.cov * lm) & (nn >= o.cov * lc) & (ii >= o.id * nn) & (nn > 0)
         key = xp.minimum(mem, cen).astype(xp.int64) * n + xp.maximum(mem, cen)
@@ -364,7 +372,7 @@ def run1(x, lens, o, seed, t, chunk=1 << 18):
             add(tried, ek[new])
             t["gapped skipped"] += int((~new).sum())
             g = g[dev(new)]
-            ms, cs, idn, col = banded(x, lens, mem[g], cen[g], dg[g], o.band)
+            ms, cs, idn, col = banded(x, dl, mem[g], cen[g], dg[g], o.band)
             ok[g] = (ms >= o.cov * lm[g]) & (cs >= o.cov * lc[g]) & (idn >= o.id * col)
             t["gapped pairs"] += len(g)
         add(acc, host(key[ok]))
@@ -417,7 +425,7 @@ def selftest():
     assert c[0] == c[1] == c[3] and c[2] == 2, c
     a, b = "MKVLAAGIVGLPNVGKSTLFNALTGAEELLKRWHE", "MKVLAAGIVGLPNVGKGGSTLFNALTGAEELLKRWHE"  # 2 inserted
     x, lens = enc([a, b])
-    got = tuple(int(v[0]) for v in banded(x, lens, dev(np.array([0])), dev(np.array([1])), dev(np.zeros(1, np.int32)), 4))
+    got = tuple(int(v[0]) for v in banded(x, dev(lens), dev(np.array([0])), dev(np.array([1])), dev(np.zeros(1, np.int32)), 4))
     assert got == (len(a), len(b), len(a), len(b)), got
     # families of 6, 25% substituted, some with a 2-residue insertion: the same clusters at any number of hash ranges
     rng = np.random.default_rng(1)
@@ -462,7 +470,7 @@ def main():
     devn = xp.cuda.runtime.getDeviceProperties(0)["name"].decode() if xp is not np else "CPU (numpy)"
     print(f"{devn}: {n:,} pieces, {int(t.pop('edges')):,} edges scored, {int(t.pop('kept')):,} kept, "
           f"{len(np.unique(centre)):,} clusters, {int(t.pop('ranges'))} hash ranges; s read {t_read:.1f}, "
-          + ", ".join(f"{k} {v:.1f}" if not k.startswith("gapped") else f"{k} {int(v):,}" for k, v in t.items()), flush=True)
+          + ", ".join(f"{k} {v:.1f}" if not k.startswith(("gapped", "sequences")) else f"{k} {int(v):,}" for k, v in t.items()), flush=True)
 
 
 if __name__ == "__main__":

@@ -451,8 +451,26 @@ The two gpuclust settings to use (in the script's docstring), both with `--adj 3
 - At 30% (two passes), 88% of the 646 s is scoring: 9.6 × 10⁷ edges ungapped, then 3.8 M banded alignments
   (~1,700 cells each, ~6 × 10⁹ cells).
 - At 50%, 70% is scoring and 28% the k-mers and their sort.
-- Both are dense arithmetic over fixed-size arrays: the work a GPU does at 10–100× a CPU core. The GPU times are
-  still to be measured (Steps, 7).
+- Both are dense arithmetic over fixed-size arrays: the work a GPU does at 10–100× a CPU core.
+
+**On an A100 80GB PCIe** (2026-12-08, the `gpuclust/` benchmark; CuPy, the same code, `--range-rows 5e7`). The
+cluster counts match the Mac's exactly (476,604 and 233,041), and the self-test passes on the GPU:
+
+| run | read | k-mers + edges | score | cover (host) | total | Mac, one numpy thread | speed-up |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50%, 1.5 M pieces, 1.3 × 10⁸ edges | 2.6 | 1.7 | 42.1 | 7.1 | 53 s | ~470 s | 9× |
+| 30%, 499k consensus, 9.6 × 10⁷ edges, 3.7 M banded | 1.0 | 1.1 | 38.4 | 0.8 | 41 s | ~810 s | 20× |
+
+- **The k-mers and their sort are done:** 130–190× the Mac, about a second.
+- **Scoring is only 6–16× the Mac, and now 80–95% of the time:** ~3 M edges a second, where an A100 should
+  manage 10⁸ or more.
+- **The host, not the kernels, is the likely limit.** Each edge's two sequences are gathered row by row from host
+  RAM in numpy on one thread, then copied to the device. That happens twice an edge: once in `score`, and again in
+  `run1`, which gathers whole rows only to read their lengths. That is 4 row gathers an edge. A row gather takes
+  0.042 s per million rows on the Mac, so the 50% run's 5.2 × 10⁸ row gathers cost ~22 s of its 42, plus 52 GB
+  over PCIe.
+- **The banded alignment isn't the limit:** at 30% the 3.7 M banded pairs are 4 chunks of ~25k small kernels, a
+  second or two of launches. A fused kernel for it (item 2 below) can wait.
 
 **Even on CPUs it is linear.** Per full shard (7.9 × 10⁸ pieces, × 1.5 for HPC cores, one numpy thread per
 hash-range bucket):
@@ -475,11 +493,17 @@ Per task, where each should run:
 | names, `clusters.tsv.gz` (DuckDB) | CPU | IO-bound |
 
 **The work, in order:**
-1. **Benchmark on an HPC GPU** (Steps, 7): seconds per stage, device memory, and a check that the cluster counts
-   match the Mac's. This shows whether CuPy's many small kernels are fast enough.
-2. **Fuse the alignment kernels if launches dominate.** The banded alignment is about 40 small kernels per cell
-   column. One `cupy.RawKernel` per pair batch (a thread per pair, the band in registers) is the upgrade; the numpy
-   code is its test oracle.
+1. **Benchmark on an HPC GPU: done** (2026-12-08, an A100 80GB; "A clusterer of our own for the GPU"). Counts match
+   the Mac's; 9–20× one numpy thread; scoring is 80–95% of the time, at ~3 M edges a second.
+2. **Feed the scorer from the device: done** (2026-12-08), to be measured with a second benchmark run.
+   - The lengths come from a copy on the device, not from row gathers.
+   - The sequences go to the device when they fit with 16 GB to spare. A shard is 4.7 × 10⁸ × 100 B = 47 GB, so
+     that needs an 80 GB card, not a 40 GB one. Otherwise each edge's rows are gathered once on the host, not twice.
+   - The log says which: `sequences on device 1` or `0`.
+   - The Kadane loop now reads contiguous rows of a transposed score array, not strided columns.
+   - On the Mac (numpy) the 30% sample gives the same clusters (233,041) and edges, and scores in 540 s instead of 600.
+   - Next, only if the banded step then shows: a fused `cupy.RawKernel` for the banded alignment (a thread per
+     pair, the band in registers; the numpy code its test oracle).
 3. **Out-of-core by hash range: done** (`--range-rows`, 2026-12-07).
    - The sequences stay in host RAM; only chunks go to the device.
    - Each pass first records every piece's m-th lowest hash. Then, one hash range at a time, the k-mers are
@@ -527,13 +551,21 @@ Per task, where each should run:
    - Check quality on the pfam subset, where Pfam scores it.
 7. ~~Close the last 0.9 points of reach~~: done, with two hash passes (reach 0.883, as `cluster -s 4`).
 
-**Rough full-scale estimate, to be replaced by item 1's numbers:**
-- Per shard, the 30% rung is:
-  - ~4 × 10¹⁰ k-mer rows to sort (GPU radix sort at ~10⁹ keys/s: under a minute of sorting);
-  - ~1.2 × 10¹³ alignment cells (seconds to minutes at 0.1–1 TCUPS);
-  - host-to-device traffic of a few TB over the hash ranges (minutes).
-- So under an hour a shard on one A100, against 3.5–40 h on a 64-core node for `cluster -s 4`.
-- The whole 30% clustering, 8 shards and the join, is roughly a GPU-day, plus the CPU consensus (~400 CPU-h).
+**Full-scale estimate from the A100 benchmark** (linear from the 499k 30% run, 41 s):
+- **As the code is now:**
+  - A shard's 30% rung (~4.7 × 10⁸ consensus pieces, 941× the benchmark) takes ~11 h on one A100. That is no
+    better than a 64-core node's 13-letter Linclust (~7 h), though still better than `cluster -s 4`'s worst case
+    (40 h).
+  - The join (~1.6–2.4 × 10⁹ representatives) takes ~37–55 h, needs 260–380 GB of host RAM, and is past the edge
+    key's exact range.
+- **If item 2 brings scoring to the k-mer step's speed-up** (~100×), a shard takes well under an hour and the join a
+  few hours: the whole 30% clustering in about a GPU-day, as first estimated.
+- **Not yet known at scale:**
+  - the ungapped repeats across hash ranges. A full shard at the default `--range-rows 5e7` has ~940 ranges; on an
+    80 GB card, `5e8` gives ~94;
+  - the host RAM of the join.
+
+  A `pieces30` trial with `RUNG30=gpuclust` measures both.
 
 ### SEARCH (later): where the GPU search does fit
 
@@ -669,7 +701,8 @@ Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs 
      - the self-test;
      - for each run, the clusters (the Mac's numpy gave 476,604 at 50% and 233,041 at 30%) and wall seconds per
        stage.
-   - Bring the log back: it settles items 1–2 of "GPU 30% clusters for all of MGnify".
+   - Bring the log back: it settles items 1–2 of "GPU 30% clusters for all of MGnify". First run 2026-12-08, an
+     A100 80GB: counts as the Mac's, 53 s at 50% and 41 s at 30%.
 
 **Resubmitting** a fraction resumes after its last finished stage. To rerun one from the start, delete its
 directory.
