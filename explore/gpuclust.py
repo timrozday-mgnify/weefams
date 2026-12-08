@@ -303,6 +303,137 @@ def add(chunks, keys):
         chunks[-1] = np.union1d(chunks[-1], b)
 
 
+# score() and banded() as one thread per edge: CUDA (NVRTC) on the GPU, and the same source through cc for the
+# self-test on a CPU. The whole-array versions above are the oracle, and their outputs match exactly.
+KSRC = r"""
+#ifdef __CUDACC_RTC__
+#define DEV __device__
+#define KERNEL extern "C" __global__
+#define EACH(n) int k = blockIdx.x * blockDim.x + threadIdx.x; if (k < n)
+#else
+#define DEV static
+#define KERNEL
+#define EACH(n) for (int k = 0; k < n; k++)
+#endif
+#define NEG (-(1 << 20))
+#define MAXB 33
+#define ARGS const unsigned char *xm, const int *im, const unsigned char *xc, const int *ic, const int *lm, \
+    const int *lc, const int *dg, const int *s62, int L, int n, int w, int *out
+
+DEV int mx(int a, int b) { return a > b ? a : b; }
+DEV int clip(int j, int L) { return j < 0 ? 0 : j >= L ? L - 1 : j; }
+
+KERNEL void ungapped(ARGS) {  /* Kadane on the diagonal: out = segment length, its identities, overlap, its
+                                 identities, segment score */
+    EACH(n) {
+        const unsigned char *p = xm + (long long)im[k] * L, *q = xc + (long long)ic[k] * L;
+        int d = dg[k], cur = 0, st = 0, idst = 0, best = 0, bs = 0, be = 0, sid = 0, idn = 0, ov = 0;
+        for (int t = 0; t < L; t++) {
+            int j = t + d, ok = t < lm[k] && j >= 0 && j < lc[k], c = q[clip(j, L)];
+            idn += ok && p[t] == c;
+            ov += ok;
+            cur += ok ? s62[p[t] * 21 + c] : -100;
+            if (cur <= 0) { cur = 0; st = t + 1; idst = idn; }
+            if (cur > best) { best = cur; bs = st; be = t + 1; sid = idn - idst; }
+        }
+        out[k] = be - bs; out[n + k] = sid; out[2 * n + k] = ov; out[3 * n + k] = idn; out[4 * n + k] = best;
+    }
+}
+
+KERNEL void banded(ARGS) {  /* local, affine gaps 11 + 1, band +-w: out = member span, centre span, identities,
+                               columns of the best cell's path. ponytail: the band's rows in local memory (2.6 KB a
+                               thread at MAXB), shared memory per block if that shows */
+    EACH(n) {
+        const unsigned char *p = xm + (long long)im[k] * L, *q = xc + (long long)ic[k] * L;
+        int d = dg[k], B = 2 * w + 1, go = 11, ge = 1, best = 0, bt[4] = {0, 0, 0, 0}, bi = 0, bj = 0;
+        int Hp[MAXB], Fp[MAXB], Tp[4][MAXB], TFp[4][MAXB], H[MAXB], F[MAXB], T[4][MAXB], TF[4][MAXB];
+        for (int b = 0; b < B; b++) {
+            Hp[b] = 0; Fp[b] = NEG;
+            for (int r = 0; r < 4; r++) Tp[r][b] = TFp[r][b] = 0;
+        }
+        for (int i = 0; i < L; i++) {
+            int e = NEG, te[4] = {0, 0, 0, 0}, rmax = -1, bb = 0;
+            for (int b = 0; b < B; b++) {
+                int j = i + d + b - w, ok = i < lm[k] && j >= 0 && j < lc[k], c = q[clip(j, L)], up = b + 1 < B;
+                int hu = up ? Hp[b + 1] : NEG, fu = up ? Fp[b + 1] : NEG, op = hu - go - ge >= fu - ge;
+                F[b] = ok ? mx(hu - go - ge, fu - ge) : NEG;  /* from above: a gap in the centre */
+                for (int r = 0; r < 4; r++) TF[r][b] = up ? (op ? Tp[r][b + 1] : TFp[r][b + 1]) : 0;
+                TF[3][b] += 1;
+                int fresh = Hp[b] <= 0, D = (fresh ? 0 : Hp[b]) + s62[p[i] * 21 + c];  /* diagonal, or start here */
+                int td[4] = {fresh ? i : Tp[0][b], fresh ? j : Tp[1][b], (fresh ? 0 : Tp[2][b]) + (p[i] == c),
+                             (fresh ? 0 : Tp[3][b]) + 1};
+                if (b) {  /* along the row: a gap in the member */
+                    int g = H[b - 1] - go - ge, oe = g >= e - ge;
+                    e = mx(g, e - ge);
+                    if (oe) for (int r = 0; r < 4; r++) te[r] = T[r][b - 1];
+                    te[3] += 1;
+                    if (!ok) e = NEG;
+                }
+                int h = mx(mx(D, F[b]), e);
+                for (int r = 0; r < 4; r++) T[r][b] = h == D ? td[r] : h == F[b] ? TF[r][b] : te[r];
+                H[b] = h = ok ? mx(h, 0) : 0;
+                if (h > rmax) { rmax = h; bb = b; }
+            }
+            if (rmax > best) {
+                best = rmax; bi = i; bj = i + d + bb - w;
+                for (int r = 0; r < 4; r++) bt[r] = T[r][bb];
+            }
+            for (int b = 0; b < B; b++) {
+                Hp[b] = H[b]; Fp[b] = F[b];
+                for (int r = 0; r < 4; r++) { Tp[r][b] = T[r][b]; TFp[r][b] = TF[r][b]; }
+            }
+        }
+        out[k] = bi - bt[0] + 1; out[n + k] = bj - bt[1] + 1; out[2 * n + k] = bt[2]; out[3 * n + k] = bt[3];
+    }
+}
+"""
+_mod = []
+
+
+def kcall(name, n, *args):
+    """Run a KSRC kernel over n edges: on the GPU, or compiled by cc on a CPU (the self-test's check)."""
+    if not _mod:
+        if xp is not np:
+            _mod.append(xp.RawModule(code=KSRC))
+        else:
+            import ctypes
+            import subprocess
+            import tempfile
+            d = tempfile.mkdtemp()
+            open(f"{d}/k.c", "w").write(KSRC)
+            subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", f"{d}/k.so", f"{d}/k.c"], check=True)
+            _mod.append(ctypes.CDLL(f"{d}/k.so"))
+    if xp is not np:
+        _mod[0].get_function(name)(((n + 127) // 128,), (128,), args)
+    else:
+        import ctypes
+        getattr(_mod[0], name)(*(a.ctypes.data_as(ctypes.c_void_p) if isinstance(a, np.ndarray) else
+                                 ctypes.c_int(int(a)) for a in args))
+
+
+def fscore(x, lens, mem, cen, diag, w=0, chunk=1 << 22):
+    """score() (w = 0) or banded(x, ..., w) as one kernel a chunk; the same outputs."""
+    assert 2 * w + 1 <= 33, "band: at most +-16 (MAXB)"
+    s62 = dev(np.array([[int(v) for v in r.split()] for r in B62.splitlines()], np.int32).ravel())
+    L, n, k = x.shape[1], len(mem), 4 if w else 5
+    out = xp.empty((k, n), xp.int32)
+    i32 = lambda v: xp.ascontiguousarray(v, dtype=xp.int32)  # noqa: E731
+    for a in range(0, n, chunk):
+        m, c = mem[a:a + chunk], cen[a:a + chunk]
+        b = len(m)
+        if isinstance(x, np.ndarray) and xp is not np:  # the sequences on the host: this chunk's rows
+            xm, xc, im = dev(x[host(m)]), dev(x[host(c)]), xp.arange(b, dtype=xp.int32)
+            ic = im
+        else:
+            xm = xc = xp.ascontiguousarray(x)
+            im, ic = i32(m), i32(c)
+        o = xp.empty((k, b), xp.int32)
+        kcall("banded" if w else "ungapped", b, xm, im, xc, ic, i32(lens[m]), i32(lens[c]), i32(diag[a:a + chunk]),
+              s62, np.int32(L), np.int32(b), np.int32(w), o)
+        out[:, a:a + b] = o
+    return tuple(out)
+
+
 def run(x, lens, o):
     """rounds > 1: cluster the centres again with new hash seeds, and compose."""
     t = defaultdict(float)
@@ -356,7 +487,7 @@ def run1(x, lens, o, seed, t, chunk=1 << 18):
         t0 = now()
         t["edges"] += len(mem)
         ok = xp.zeros(len(mem), bool)
-        sl, si, ol, oi, sc = score(x, dl, mem, cen, dg)
+        sl, si, ol, oi, sc = (score if xp is np else fscore)(x, dl, mem, cen, dg)  # one kernel on a GPU
         lm, lc = dl[mem], dl[cen]
         for nn, ii in ((sl, si), (ol, oi)):  # the best segment, or the whole overlap, passes
             ok |= (nn >= o.cov * lm) & (nn >= o.cov * lc) & (ii >= o.id * nn) & (nn > 0)
@@ -372,7 +503,7 @@ def run1(x, lens, o, seed, t, chunk=1 << 18):
             add(tried, ek[new])
             t["gapped skipped"] += int((~new).sum())
             g = g[dev(new)]
-            ms, cs, idn, col = banded(x, dl, mem[g], cen[g], dg[g], o.band)
+            ms, cs, idn, col = (banded if xp is np else fscore)(x, dl, mem[g], cen[g], dg[g], o.band)
             ok[g] = (ms >= o.cov * lm[g]) & (cs >= o.cov * lc[g]) & (idn >= o.id * col)
             t["gapped pairs"] += len(g)
         add(acc, host(key[ok]))
@@ -427,6 +558,22 @@ def selftest():
     x, lens = enc([a, b])
     got = tuple(int(v[0]) for v in banded(x, dev(lens), dev(np.array([0])), dev(np.array([1])), dev(np.zeros(1, np.int32)), 4))
     assert got == (len(a), len(b), len(a), len(b)), got
+    # the fused kernels (CUDA on a GPU; cc on a CPU, if there is one) against the whole-array versions
+    import shutil
+    if xp is not np or shutil.which("cc"):
+        rng = np.random.default_rng(2)
+        root = rng.integers(0, 20, (300, 100)).astype(np.uint8)
+        x = np.where(rng.random((600, 100)) < 0.3, rng.integers(0, 21, (600, 100)), np.tile(root, (2, 1))).astype(np.uint8)
+        lens = rng.integers(20, 101, 600).astype(np.int32)
+        x[np.arange(100)[None, :] >= lens[:, None]] = AA.index("X")
+        e = 5000
+        m, c = dev(rng.integers(0, 600, e)), dev(rng.integers(0, 600, e))
+        d = dev(np.where(rng.random(e) < 0.5, rng.integers(-3, 4, e), rng.integers(-99, 100, e)).astype(np.int32))
+        xd, ld = dev(x), dev(lens)
+        for want, got in ((score(x, ld, m, c, d), fscore(xd, ld, m, c, d)),
+                          (banded(x, ld, m, c, d, 8), fscore(xd, ld, m, c, d, 8))):
+            for a_, b_ in zip(want, got):
+                assert (host(a_) == host(b_)).all(), (host(a_) != host(b_)).sum()
     # families of 6, 25% substituted, some with a 2-residue insertion: the same clusters at any number of hash ranges
     rng = np.random.default_rng(1)
     fam = []
