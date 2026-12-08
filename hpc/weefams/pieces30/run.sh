@@ -17,7 +17,9 @@
 # RELEASE: the MGnify Proteins release directory (mgy_protein_sequences.parquet); CLUSTERS: the 30% table of the
 # MGnify90 representatives (representative, member), whose members are the proteins used.
 # Settings: FRAC=1 (a hash fraction, for a trial), SHARDS=8, RUNG30=cluster, GRES=gpu:1, GRES_FINAL=$GRES, PARALLEL=2 (shard tasks at once: each holds about
-# 1/SHARDS of the disk), OUT=out. Resubmitting resumes each job after its last finished stage.
+# 1/SHARDS of the disk), OUT=out; the shard and final jobs' CPUS_SHARD=64 MEM_SHARD=256G TIME_SHARD=4-00:00:00
+# CPUS_FINAL=64 MEM_FINAL=512G TIME_FINAL=3-00:00:00 (full-scale sizes: a trial needs far less, and a GPU node may
+# have fewer cores or less memory). Resubmitting resumes each job after its last finished stage.
 # Output, for weefams: $OUT/clusters.tsv.gz (representative, member; members MGYP<12 digits>_<start>, the ladder's
 # CLUSTERS for pieces), $OUT/final.parquet (piece, cluster), $OUT/summary.json; costs in $OUT/stages*.tsv.
 set -euo pipefail
@@ -31,11 +33,15 @@ sif=../weefams_0.16.sif
 if [[ -z ${PART:-} ]]; then  # not one of the three jobs (even inside an allocation, or under sbatch): submit them (sizes for the full run: docs/weefams-pieces-hpc.md)
     export RELEASE CLUSTERS SHARDS OUT FRAC RUNG30=${RUNG30:-cluster}
     gpu=() gpuf=() && [[ $RUNG30 != gpuclust ]] || gpu=(--gres="${GRES:-gpu:1}") gpuf=(--gres="${GRES_FINAL:-${GRES:-gpu:1}}")
-    c=$(sbatch --parsable --export=ALL,PART=chop --cpus-per-task=32 --mem=128G --time=1-00:00:00 run.sh)
+    # a job that can't be submitted (e.g. no node has its GPUs, cores and memory) cancels the ones before it
+    c=$(sbatch --parsable --export=ALL,PART=chop --cpus-per-task=32 --mem=128G --time=1-00:00:00 run.sh) \
+        || { echo "the chop job wasn't submitted" >&2; exit 1; }
     s=$(sbatch --parsable --export=ALL,PART=shard --dependency=afterok:$c --array=0-$((SHARDS - 1))%${PARALLEL:-2} \
-        ${gpu[@]+"${gpu[@]}"} --cpus-per-task=64 --mem=256G --time=4-00:00:00 run.sh)
-    f=$(sbatch --parsable --export=ALL,PART=final --dependency=afterok:$s ${gpuf[@]+"${gpuf[@]}"} --cpus-per-task=64 --mem=512G \
-        --time=3-00:00:00 run.sh)
+        ${gpu[@]+"${gpu[@]}"} --cpus-per-task="${CPUS_SHARD:-64}" --mem="${MEM_SHARD:-256G}" --time="${TIME_SHARD:-4-00:00:00}" \
+        run.sh) || { scancel "$c"; echo "the shard jobs weren't submitted (chop $c cancelled)" >&2; exit 1; }
+    f=$(sbatch --parsable --export=ALL,PART=final --dependency=afterok:$s ${gpuf[@]+"${gpuf[@]}"} \
+        --cpus-per-task="${CPUS_FINAL:-64}" --mem="${MEM_FINAL:-512G}" --time="${TIME_FINAL:-3-00:00:00}" run.sh) \
+        || { scancel "$c" "$s"; echo "the final job wasn't submitted (chop $c and shards $s cancelled)" >&2; exit 1; }
     echo "chop $c, shards $s, final $f: logs weefams-pieces30.<job>_<task>.log, costs $OUT/stages*.tsv"
     exit 0
 fi
