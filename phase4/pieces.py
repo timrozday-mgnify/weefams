@@ -237,25 +237,33 @@ class Ladder:
         self.done = {ln.split("\t")[0] for ln in self.st.read_text().splitlines()[1:]}
         self.log = open(self.d / f"stages{tag}.log", "a")
 
-    def stage(self, name, cmd):
-        """Run cmd as a child; record wall, CPU (rusage of the child and its waited-for descendants), peak RSS, disk."""
+    def stage(self, name, cmd, envs=None):
+        """Run cmd as a child, or a list of cmds as children at once (each with its env from envs); record wall, CPU
+        (rusage of the children and their waited-for descendants), peak RSS (the largest child's), disk."""
         if name in self.done:
             return
-        print(f"{time.strftime('%H:%M:%S')} {name}: {' '.join(map(str, cmd))}", file=self.log, flush=True)
+        cmds = cmd if isinstance(cmd[0], list) else [cmd]
+        for c in cmds:
+            print(f"{time.strftime('%H:%M:%S')} {name}: {' '.join(map(str, c))}", file=self.log, flush=True)
         t, peak, last = time.time(), du(self.d), time.time()
-        p = subprocess.Popen(list(map(str, cmd)), stdout=self.log, stderr=subprocess.STDOUT)
-        while True:
-            pid, status, ru = os.wait4(p.pid, os.WNOHANG)
-            if pid:
-                break
+        ps = [subprocess.Popen(list(map(str, c)), stdout=self.log, stderr=subprocess.STDOUT, env=e)
+              for c, e in zip(cmds, envs or [None] * len(cmds))]
+        left, cpu, rss, bad = {p.pid for p in ps}, 0.0, 0.0, False
+        while left:
+            for pid in list(left):
+                got, status, ru = os.wait4(pid, os.WNOHANG)
+                if got:
+                    left.discard(pid)
+                    bad |= os.waitstatus_to_exitcode(status) != 0
+                    cpu += ru.ru_utime + ru.ru_stime
+                    rss = max(rss, ru.ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20))  # B macOS, KiB Linux
             if time.time() - last >= 15:
                 peak, last = max(peak, du(self.d)), time.time()
             time.sleep(0.2)
-        if os.waitstatus_to_exitcode(status):
+        if bad:
             raise SystemExit(f"stage {name} failed: see {self.d / 'stages.log'}")
         end = du(self.d)
-        rss = ru.ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20)  # bytes on macOS, KiB on Linux
-        row = [name, time.time() - t, ru.ru_utime + ru.ru_stime, rss, max(peak, end), end]
+        row = [name, time.time() - t, cpu, rss, max(peak, end), end]
         with open(self.st, "a") as f:
             f.write("\t".join(str(x) if isinstance(x, str) else f"{x:.2f}" for x in row) + "\n")
         self.done.add(name)
@@ -288,11 +296,26 @@ class Ladder:
         return w / "prof"
 
     def gpuclust(self, where, db, out):
-        """out: a clustering DB of db at 30% by gpuclust, through FASTA (convert2fasta keeps the index's order)."""
+        """out: a clustering DB of db at 30% by gpuclust, through FASTA (convert2fasta keeps the index's order), in
+        gpuclust's parts: the hash ranges split over every GPU the job has (CUDA_VISIBLE_DEVICES), one task each."""
+        py, w = [sys.executable, GPUCLUST], f"{out}.g"
         self.stage(f"fasta@{where}", ["mmseqs", "convert2fasta", db, f"{out}.faa"])
-        self.stage(f"gpuclust@{where}", [sys.executable, GPUCLUST, f"{out}.faa", f"{out}.tsv", "--keys",
-                                         f"{db}.index", *G30, "--cov", self.a.cov])
+        self.stage(f"gpuprep@{where}", [*py, "--part", "prep", f"{out}.faa", w, "--keys", f"{db}.index"])
         Path(f"{out}.faa").unlink(missing_ok=True)
+        gpus = [g for g in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if g] or [None]
+        opt = [*G30, "--cov", self.a.cov, "--tasks", len(gpus)]
+        # each task's k-mer buckets: a quarter of the job's memory between them (the rest: x.npy's page cache, the
+        # cutoffs, the cover)
+        hg = self.a.mem_gb * 0.25 / len(gpus) if self.a.mem_gb else 150
+        rounds = G30[G30.index("--rounds") + 1]
+        for r in range(rounds):
+            self.stage(f"gpuedges{r}@{where}",
+                       [[*py, "--part", "edges", w, "--round", r, "--task", k, *opt, "--host-gb", hg]
+                        for k in range(len(gpus))],
+                       [None if g is None else {**os.environ, "CUDA_VISIBLE_DEVICES": g} for g in gpus])
+            self.stage(f"gpucover{r}@{where}", [*py, "--part", "cover", w, *([f"{out}.tsv"] if r == rounds - 1 else []),
+                                                "--round", r, *opt])
+        shutil.rmtree(w, ignore_errors=True)
         self.stage(f"tsv2db@{where}", ["mmseqs", "tsv2db", f"{out}.tsv", out, "--output-dbtype", 6])
         Path(f"{out}.tsv").unlink(missing_ok=True)
 

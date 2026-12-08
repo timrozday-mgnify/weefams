@@ -9,13 +9,14 @@
 #   shard   an array task per shard: createdb, Linclust 50%, consensus representatives, then the 30% rung: RUNG30=cluster
 #           (cluster -s 4), RUNG30=linclust (13-letter Linclust: linear, 2 points less reach) or RUNG30=gpuclust
 #           (explore/gpuclust.py: linear, as cluster -s 4 on the pfam sample; the shard and final jobs then ask for
-#           a GPU, GRES, default gpu:1);
-#   final   the 30% representatives of all shards joined (13-letter Linclust at 30%, or gpuclust), then the names.
+#           GPUs, GRES, default gpu:1, an 80 GB card or larger at full scale);
+#   final   the 30% representatives of all shards joined (13-letter Linclust at 30%, or gpuclust over every GPU
+#           the job has: GRES_FINAL, default GRES; e.g. gpu:h200:4 at full scale), then the names.
 # Submit from this directory, without sbatch (it submits the three jobs itself):
 #   RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv bash run.sh
 # RELEASE: the MGnify Proteins release directory (mgy_protein_sequences.parquet); CLUSTERS: the 30% table of the
 # MGnify90 representatives (representative, member), whose members are the proteins used.
-# Settings: FRAC=1 (a hash fraction, for a trial), SHARDS=8, RUNG30=cluster, GRES=gpu:1, PARALLEL=2 (shard tasks at once: each holds about
+# Settings: FRAC=1 (a hash fraction, for a trial), SHARDS=8, RUNG30=cluster, GRES=gpu:1, GRES_FINAL=$GRES, PARALLEL=2 (shard tasks at once: each holds about
 # 1/SHARDS of the disk), OUT=out. Resubmitting resumes each job after its last finished stage.
 # Output, for weefams: $OUT/clusters.tsv.gz (representative, member; members MGYP<12 digits>_<start>, the ladder's
 # CLUSTERS for pieces), $OUT/final.parquet (piece, cluster), $OUT/summary.json; costs in $OUT/stages*.tsv.
@@ -29,11 +30,11 @@ sif=../weefams_0.16.sif
 
 if [[ -z ${PART:-} ]]; then  # not one of the three jobs (even inside an allocation, or under sbatch): submit them (sizes for the full run: docs/weefams-pieces-hpc.md)
     export RELEASE CLUSTERS SHARDS OUT FRAC RUNG30=${RUNG30:-cluster}
-    gpu=() && [[ $RUNG30 != gpuclust ]] || gpu=(--gres="${GRES:-gpu:1}")
+    gpu=() gpuf=() && [[ $RUNG30 != gpuclust ]] || gpu=(--gres="${GRES:-gpu:1}") gpuf=(--gres="${GRES_FINAL:-${GRES:-gpu:1}}")
     c=$(sbatch --parsable --export=ALL,PART=chop --cpus-per-task=32 --mem=128G --time=1-00:00:00 run.sh)
     s=$(sbatch --parsable --export=ALL,PART=shard --dependency=afterok:$c --array=0-$((SHARDS - 1))%${PARALLEL:-2} \
         ${gpu[@]+"${gpu[@]}"} --cpus-per-task=64 --mem=256G --time=4-00:00:00 run.sh)
-    f=$(sbatch --parsable --export=ALL,PART=final --dependency=afterok:$s ${gpu[@]+"${gpu[@]}"} --cpus-per-task=64 --mem=512G \
+    f=$(sbatch --parsable --export=ALL,PART=final --dependency=afterok:$s ${gpuf[@]+"${gpuf[@]}"} --cpus-per-task=64 --mem=512G \
         --time=3-00:00:00 run.sh)
     echo "chop $c, shards $s, final $f: logs weefams-pieces30.<job>_<task>.log, costs $OUT/stages*.tsv"
     exit 0
@@ -45,7 +46,7 @@ binds=()
 for p in "$release" "$clusters" "$(realpath "$RELEASE")" "$(realpath "$CLUSTERS")" "$(realpath "$PWD")"; do
     t=/$(cut -d/ -f2 <<< "$p"); [[ " ${binds[*]-} " == *" $t "* ]] || binds+=(-B "$t")
 done
-nv=() && [[ ${RUNG30:-cluster} != gpuclust ]] || nv=(--nv)
+nv=() && [[ ${RUNG30:-cluster} != gpuclust || $PART == chop ]] || nv=(--nv)
 "$bin" exec ${nv[@]+"${nv[@]}"} "${binds[@]}" "$sif" python /opt/mgx/phase4/pieces.py ladder --release "$release" --clusters "$clusters" \
     --frac "$FRAC" --dir "$OUT" --shards "$SHARDS" --rounds 0 --join --rung30 "${RUNG30:-cluster}" --part "$PART" --shard "${SLURM_ARRAY_TASK_ID:-0}" \
     --threads "${SLURM_CPUS_PER_TASK:-32}" --mem-gb "$(( ${SLURM_MEM_PER_NODE:-131072} / 1024 ))"

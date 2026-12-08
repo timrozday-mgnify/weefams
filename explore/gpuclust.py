@@ -11,17 +11,23 @@
    other node joins its best-ranked centre neighbour. --rounds 2 clusters the centres again with new seeds (as
    Linclust's second k-mer pass over its representatives) and composes the two.
 
-Out of core: the sequences go to the device if they fit (with 16 GB to spare), else stay in host RAM and only
-chunks go to the device. The k-mers are taken one hash range at
-a time (a group of equal k-mers never spans two), recomputed from the sequences for each range, so the device holds
-at most --range-rows k-mers and their edges; only the edges that pass are kept, on the host, and the cover runs there.
-The result doesn't depend on the number of ranges (the self-test checks it).
+Out of core: the sequences go to the device if they fit (with 16 GB to spare); otherwise they stay in host RAM (or a
+memory-mapped .npy) and each hash range's pieces go to the device in turn. A group of equal k-mers never spans two
+hash ranges, so the ranges are independent. The k-mers are hashed once for each group of ranges whose rows fit in
+--host-gb and kept on the host by range; each range's edges are then made and scored on the device. Only the
+accepted pairs are kept, on the host, and the cover runs there. The result doesn't depend on the number of ranges,
+groups or tasks (the self-test checks it).
 
 The settings measured against MMseqs2 (pfam sample, docs/weefams-pieces-hpc.md):
   50%: --id 0.5 -k 6 -m 40 --adj 3 --rounds 2
   30%: --id 0.3 --alph 13 -k 7 -m 50 --adj 3 --passes 2 --rounds 2 --band 8 --gmin 50
 
   python explore/gpuclust.py IN.faa[.gz] OUT.tsv [options]     (no arguments: the self-test)
+Or in parts, across jobs (the same clusters), for inputs too large for one GPU job:
+  gpuclust.py --part prep IN.faa DIR [--keys K]       DIR/x.npy (n x L residues), lens.npy, ids.npy
+  for each round r (as --rounds), with the same options:
+    gpuclust.py --part edges DIR --round r --task t --tasks T [options]   (t = 0..T-1, any GPUs): DIR/acc{r}_{t}.npy
+    gpuclust.py --part cover DIR [OUT.tsv on the last round] --round r --tasks T [options]: DIR/centre{r}.npy
 IN: one sequence per line after each header (as pieces.py's chop and MMseqs2's convert2fasta write them).
 OUT.tsv: representative, member, a cluster's rows together and its representative first; the input's names, or with
 --keys DB.index (the MMseqs2 DB the FASTA came from, by convert2fasta: same order) the DB's keys, for tsv2db.
@@ -89,25 +95,62 @@ ALPH = {21: [*AA],
 REDUCE = {a: np.array([next(i for i, g in enumerate(gs) if c in g) for c in AA], np.int64) for a, gs in ALPH.items()}
 
 
-def read(path, names=True):
-    """FASTA with each sequence on one line -> (names or None, x: (n, L) residue codes, lens), on the host."""
+LUT = np.full(256, AA.index("X"), np.uint8)
+LUT[np.frombuffer(AA.encode(), np.uint8)] = np.arange(len(AA))
+
+
+def records(path, size=1 << 28):
+    """Blocks of whole records (bytes) of a FASTA with each sequence on one line."""
     with (gzip.open if str(path).endswith(".gz") else open)(path, "rb") as f:
-        raw = np.frombuffer(f.read() + b"\n", np.uint8)
+        rest = b""
+        while b := f.read(size):
+            buf = rest + b
+            k = buf.rfind(b"\n>")  # the last record may be incomplete: it goes with the next block
+            if k < 0:
+                rest = buf
+                continue
+            rest = buf[k + 1:]
+            yield buf[:k + 1]
+        if rest.strip():
+            yield rest + b"\n"
+
+
+def parse(buf, names=False, L=None):
+    """One block -> (names or None, x (n, L) residue codes or None without L, lens)."""
+    raw = np.frombuffer(buf, np.uint8)
     nl = np.flatnonzero(raw == 10)
     st = np.concatenate([[0], nl[:-1] + 1])
     keep = nl > st  # no empty lines
     st, nl = st[keep], nl[keep]
-    assert len(st) % 2 == 0 and (raw[st[0::2]] == ord(">")).all(), f"{path}: not one sequence line per header"
+    assert len(st) % 2 == 0 and (raw[st[0::2]] == ord(">")).all(), "not one sequence line per header"
     ss, lens = st[1::2], (nl[1::2] - st[1::2]).astype(np.int32)
-    lut = np.full(256, AA.index("X"), np.uint8)
-    lut[np.frombuffer(AA.encode(), np.uint8)] = np.arange(len(AA))
-    L, c = int(lens.max()), 1 << 20
-    x, col = np.empty((len(lens), L), np.uint8), np.arange(L)
+    nm = [raw[a + 1:b].tobytes().decode() for a, b in zip(st[0::2], nl[0::2])] if names else None
+    if L is None:
+        return nm, None, lens
+    x, col, c = np.empty((len(lens), L), np.uint8), np.arange(L), 1 << 20
     for a in range(0, len(lens), c):
         idx = np.minimum(ss[a:a + c, None] + col, len(raw) - 1)
-        x[a:a + c] = np.where(col < lens[a:a + c, None], lut[raw[idx]], AA.index("X"))
-    nm = [raw[a + 1:b].tobytes().decode() for a, b in zip(st[0::2], nl[0::2])] if names else None
+        x[a:a + c] = np.where(col < lens[a:a + c, None], LUT[raw[idx]], AA.index("X"))
     return nm, x, lens
+
+
+def read(path, names=True, out=None, block=1 << 28):
+    """FASTA with each sequence on one line -> (names or None, x: (n, L) residue codes, lens), on the host, in two
+    passes over the file by blocks: the lengths, then the residues. With out, x is a memory-mapped .npy there."""
+    nm, ls = [], []
+    for b in records(path, block):
+        a, _, ln = parse(b, names)
+        nm += a or []
+        ls.append(ln)
+    lens = np.concatenate(ls)
+    n, L = len(lens), int(lens.max())
+    x = np.lib.format.open_memmap(out, "w+", np.uint8, (n, L)) if out else np.empty((n, L), np.uint8)
+    a = 0
+    for b in records(path, block):
+        xb = parse(b, False, L)[1]
+        x[a:a + len(xb)] = xb
+        a += len(xb)
+    return (nm if names else None), x, lens
 
 
 def hashes(xc, lc, alph, k, seed):
@@ -434,87 +477,144 @@ def fscore(x, lens, mem, cen, diag, w=0, chunk=1 << 22):
     return tuple(out)
 
 
-def run(x, lens, o):
-    """rounds > 1: cluster the centres again with new hash seeds, and compose."""
-    t = defaultdict(float)
-    centre = run1(x, lens, o, 0, t)
-    for r in range(1, o.rounds):
-        reps = np.unique(centre)
-        c2 = run1(x[reps], lens[reps], o, r * o.passes, t)
-        centre = reps[c2][np.searchsorted(reps, centre)]
+STAGE = False  # stage the sequences a range at a time even when they fit on the device (the self-test's check)
+
+
+def run(x, lens, o, tasks=1):
+    """All rounds in one process. rounds > 1: cluster the centres again with new hash seeds, and compose. tasks > 1
+    splits the hash ranges as --part edges does across jobs (the same clusters)."""
+    t, centre = defaultdict(float), None
+    for r in range(o.rounds):
+        sub = None if r == 0 else np.unique(centre)
+        acc = [a for k in range(tasks) for a in pairs(x, lens, sub, o, r * o.passes, t, k, tasks)]
+        c = cover1(lens if sub is None else lens[sub], acc, t)
+        centre = c if sub is None else sub[c][np.searchsorted(sub, centre)]
     return centre, t
 
 
-def run1(x, lens, o, seed, t, chunk=1 << 18):
-    n = len(lens)
-    R = max(1, int(-(-n * o.m * o.passes // o.range_rows)))  # hash ranges
+def buckets(src, dl, cut, n, R, g0, g1, o, seed, chunk):
+    """The selected k-mer rows of hash ranges g0..g1-1, on the host: {range: [(piece, position, hash) per pass]}.
+    One hashing pass over the pieces serves the whole group of ranges."""
+    B = {r: [([], [], []) for _ in range(o.passes)] for r in range(g0, g1)}
+    for p in range(o.passes):
+        for a in range(0, n, chunk):
+            xc, lc = src(a, a + chunk), dl[a:a + chunk]
+            h = hashes(xc, lc, o.alph, o.k, seed + p)
+            sel = (h <= dev(cut[p][a:a + chunk])[:, None]) & (h != MAXH)
+            if R > 1:  # the range of a k-mer is by the first pass's hash, so a k-mer is in one range in every pass
+                h0 = h if p == 0 else hashes(xc, lc, o.alph, o.k, seed)
+                rg = (((h0 >> xp.uint64(32)) * xp.uint64(R)) >> xp.uint64(32)).astype(xp.int32)
+                sel &= (rg >= g0) & (rg < g1)
+            i, j = xp.nonzero(sel)
+            hh = h[i, j]
+            rr = rg[i, j] if R > 1 else xp.full(len(i), g0, xp.int32)
+            s = xp.argsort(rr, kind="stable")  # by range, the order within a range kept
+            P, Q, H = host((i[s] + a).astype(xp.int32)), host(j[s].astype(xp.int16)), host(hh[s])
+            ends = np.cumsum(host(xp.bincount(rr - g0, minlength=g1 - g0)))
+            for r, b, e in zip(range(g0, g1), np.concatenate([[0], ends[:-1]]), ends):
+                for lst, v in zip(B[r][p], (P, Q, H)):
+                    lst.append(v[b:e])
+    return B
+
+
+def mix(k):
+    """A 64-bit hash (splitmix64's finaliser), on the host."""
+    k = (k ^ (k >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    k = (k ^ (k >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return k ^ (k >> np.uint64(31))
+
+
+def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
+    """The accepted pairs (min * n + max of the round's indices, int64) of this task's share of the hash ranges, as
+    sorted host chunks. sub: the round's pieces (rows of x), None for all. x may be a memory-mapped .npy.
+    The k-mers are hashed once for each group of ranges whose rows fit in --host-gb, kept on the host by range; each
+    range then goes to the device for its edges and scoring."""
+    ln = lens if sub is None else lens[sub]
+    n = len(ln)
+    rows = (lambda a, b: x[a:b]) if sub is None else (lambda a, b: x[sub[a:b]])
+    take = (lambda i: x[i]) if sub is None else (lambda i: x[sub[i]])
+    R = max(tasks, int(-(-n * o.m * o.passes // o.range_rows)))  # hash ranges, at least one a task
     t["ranges"] = max(t["ranges"], R)
-    acc, tried, cut = [], [], [np.empty(n, np.uint64) for _ in range(o.passes)]  # pairs accepted; edges banded
-    # the sequences on the device if they fit with room to spare for a range's k-mers, edges and scoring chunks;
-    # otherwise rows are gathered on the host for each chunk of edges. The lengths are always on the device.
+    dl = dev(ln)
+    # the round's sequences on the device if they fit, with room to spare for a range's k-mers, edges and scoring;
+    # otherwise each range's pieces are staged to the device (one gather a piece a range). numpy: all on the host.
     # ponytail: a fixed 16 GB margin, measured to need ~5 GB at --range-rows 5e7
-    if xp is not np and x.nbytes < xp.cuda.Device().mem_info[0] - (16 << 30):
-        x = dev(x)
-    t["sequences on device"] = max(t["sequences on device"], int(not isinstance(x, np.ndarray)))
-    dl = dev(lens)
+    X = None
+    if xp is np:
+        X = rows(0, n)
+    elif not STAGE and n * x.shape[1] < xp.cuda.Device().mem_info[0] - (16 << 30):
+        X = dev(rows(0, n))
+    t["sequences on device"] = max(t["sequences on device"], int(X is not None and xp is not np))
+    src = (lambda a, b: X[a:b]) if X is not None else (lambda a, b: dev(rows(a, b)))
     t0 = now()
+    cut = [np.empty(n, np.uint64) for _ in range(o.passes)]
     for p in range(o.passes):  # each piece's m-th lowest hash: its k-mers in the pass are those at or under it
         for a in range(0, n, chunk):
-            h = xp.sort(hashes(dev(x[a:a + chunk]), dl[a:a + chunk], o.alph, o.k, seed + p), 1)
+            h = xp.sort(hashes(src(a, a + chunk), dl[a:a + chunk], o.alph, o.k, seed + p), 1)
             cut[p][a:a + chunk] = host(h[:, min(o.m, h.shape[1]) - 1])
     t["kmers+edges"] += now() - t0
-    for r in range(R):  # the range of a k-mer is by the first pass's hash, so a k-mer is in one range in every pass
+    lo, hi = task * R // tasks, (task + 1) * R // tasks
+    G = max(1, int(o.host_gb * 2**30 / (14 * o.range_rows)))  # ranges a group: 14 B a k-mer row on the host
+    acc, tried = [], []  # pairs accepted; edges banded
+    for g0 in range(lo, hi, G):
         t0 = now()
-        E = []
-        for p in range(o.passes):
-            P, Q, Hs, Ls = [], [], [], []
-            for a in range(0, n, chunk):
-                xc, lc = dev(x[a:a + chunk]), dl[a:a + chunk]
-                h = hashes(xc, lc, o.alph, o.k, seed + p)
-                sel = (h <= dev(cut[p][a:a + chunk])[:, None]) & (h != MAXH)
-                if R > 1:
-                    h0 = h if p == 0 else hashes(xc, lc, o.alph, o.k, seed)
-                    sel &= ((h0 >> xp.uint64(32)) * xp.uint64(R)) >> xp.uint64(32) == r
-                i, j = xp.nonzero(sel)
-                P.append((i + a).astype(xp.int32)), Q.append(j.astype(xp.int32)), Hs.append(h[i, j]), Ls.append(lc[i])
-            E.append(edges(*(xp.concatenate(v) for v in (P, Q, Hs, Ls)), o.adj))
-            del P, Q, Hs, Ls
-        # ponytail: an edge found through different k-mers in two ranges is scored ungapped in both (the banded step
-        # skips the pairs accepted already); a global dedup of scored edges if the ungapped repeats show at scale
-        mem, cen, dg = dedup(*(xp.concatenate([e[i] for e in E]) for i in range(3)))
-        del E
+        B = buckets(src, dl, cut, n, R, g0, min(hi, g0 + G), o, seed, chunk)
         t["kmers+edges"] += now() - t0
-        t0 = now()
-        t["edges"] += len(mem)
-        ok = xp.zeros(len(mem), bool)
-        sl, si, ol, oi, sc = (score if xp is np else fscore)(x, dl, mem, cen, dg)  # one kernel on a GPU
-        lm, lc = dl[mem], dl[cen]
-        for nn, ii in ((sl, si), (ol, oi)):  # the best segment, or the whole overlap, passes
-            ok |= (nn >= o.cov * lm) & (nn >= o.cov * lc) & (ii >= o.id * nn) & (nn > 0)
-        key = xp.minimum(mem, cen).astype(xp.int64) * n + xp.maximum(mem, cen)
-        if o.band:  # the rest with an ungapped segment of score >= gmin: banded gapped alignment
-            g = xp.flatnonzero(~ok & (sc >= o.gmin))
-            # but not the pairs accepted already (in an earlier range, or here on another diagonal), nor the edges
-            # banded already in an earlier range (the same edge through another k-mer): the result is unchanged.
-            # ponytail: the edge key wraps past ~3e8 pieces (a full shard: a few edges a shard wrongly skipped)
-            gm, gc, gd = (host(v[g]).astype(np.uint64) for v in (mem, cen, dg))
-            ek = (gm * np.uint64(n) + gc) * np.uint64(199) + (gd + np.uint64(99))
-            new = ~seen(acc + [np.unique(host(key[ok]))], host(key[g])) & ~seen(tried, ek)
-            add(tried, ek[new])
-            t["gapped skipped"] += int((~new).sum())
-            g = g[dev(new)]
-            ms, cs, idn, col = (banded if xp is np else fscore)(x, dl, mem[g], cen[g], dg[g], o.band)
-            ok[g] = (ms >= o.cov * lm[g]) & (cs >= o.cov * lc[g]) & (idn >= o.id * col)
-            t["gapped pairs"] += len(g)
-        add(acc, host(key[ok]))
-        t["score"] += now() - t0
+        for r in range(g0, min(hi, g0 + G)):
+            t0 = now()
+            E = []
+            for P, Q, H in B.pop(r):
+                P = dev(np.concatenate(P))
+                E.append(edges(P, dev(np.concatenate(Q)).astype(xp.int32), dev(np.concatenate(H)), dl[P], o.adj))
+            # ponytail: an edge found through different k-mers in two ranges is scored ungapped in both (the banded
+            # step skips the pairs accepted already); a global dedup of scored edges if the repeats cost too much
+            mem, cen, dg = dedup(*(xp.concatenate([e[i] for e in E]) for i in range(3)))
+            del E
+            t["kmers+edges"] += now() - t0
+            t0 = now()
+            t["edges"] += len(mem)
+            if X is not None:
+                xs, ls, mi, ci = X, dl, mem, cen
+            else:  # this range's pieces to the device, the edges renumbered into them
+                inv = xp.unique(xp.concatenate([mem, cen]))
+                xs, ls = dev(take(host(inv))), dl[inv]
+                mi, ci = xp.searchsorted(inv, mem).astype(xp.int32), xp.searchsorted(inv, cen).astype(xp.int32)
+            ok = xp.zeros(len(mem), bool)
+            sl, si, ol, oi, sc = (score if xp is np else fscore)(xs, ls, mi, ci, dg)  # one kernel on a GPU
+            lm, lc = dl[mem], dl[cen]
+            for nn, ii in ((sl, si), (ol, oi)):  # the best segment, or the whole overlap, passes
+                ok |= (nn >= o.cov * lm) & (nn >= o.cov * lc) & (ii >= o.id * nn) & (nn > 0)
+            key = xp.minimum(mem, cen).astype(xp.int64) * n + xp.maximum(mem, cen)  # exact to n = 3e9
+            if o.band:  # the rest with an ungapped segment of score >= gmin: banded gapped alignment
+                g = xp.flatnonzero(~ok & (sc >= o.gmin))
+                # but not the pairs accepted already (in an earlier range, or here on another diagonal), nor the
+                # edges banded already in an earlier range (the same edge through another k-mer): the result is
+                # unchanged. The edge's key is a 64-bit hash of (pair, diagonal). ponytail: ~10^10 keys collide a
+                # few hundred times (a few edges skipped, no pair wrongly accepted)
+                gk, gd = host(key[g]).astype(np.uint64), host(dg[g]).astype(np.int64)
+                ek = mix(gk ^ mix((gd + 99).astype(np.uint64)))
+                new = ~seen(acc + [np.unique(host(key[ok]))], host(key[g])) & ~seen(tried, ek)
+                add(tried, ek[new])
+                t["gapped skipped"] += int((~new).sum())
+                g = g[dev(new)]
+                ms, cs, idn, col = (banded if xp is np else fscore)(xs, ls, mi[g], ci[g], dg[g], o.band)
+                ok[g] = (ms >= o.cov * lm[g]) & (cs >= o.cov * lc[g]) & (idn >= o.id * col)
+                t["gapped pairs"] += len(g)
+            add(acc, host(key[ok]))
+            t["score"] += now() - t0
+    return acc
+
+
+def cover1(ln, acc, t):
+    """The greedy cover of the round's accepted pairs: each piece's centre (round indices)."""
     t0 = now()
-    pair = np.unique(np.concatenate(acc)) if acc else np.zeros(0, np.int64)
+    n = len(ln)
+    pair = np.unique(np.concatenate(acc)) if len(acc) else np.zeros(0, np.int64)
     u, v = pair // n, pair % n
     t["kept"] += len(pair)
     deg = np.bincount(u, minlength=n) + np.bincount(v, minlength=n)
     rank = np.empty(n, np.int64)
-    rank[np.lexsort([-lens, -deg])] = np.arange(n)
+    rank[np.lexsort([-ln, -deg])] = np.arange(n)
     centre = cover(n, u, v, rank)
     t["cover"] += now() - t0
     return centre
@@ -537,6 +637,11 @@ def parser():
     ap.add_argument("--range-rows", type=float, default=5e7,
                     help="k-mers on the device at once: the hash ranges are pieces x m x passes / this (2e7 on 16 GB)")
     ap.add_argument("--keys", help="write the keys of this MMseqs2 .index (the DB the FASTA came from) for names")
+    ap.add_argument("--host-gb", type=float, default=150, help="host RAM for the k-mer rows of a group of ranges")
+    ap.add_argument("--part", choices=["prep", "edges", "cover"], help="one part of a run split across jobs (below)")
+    ap.add_argument("--round", type=int, default=0)
+    ap.add_argument("--task", type=int, default=0)
+    ap.add_argument("--tasks", type=int, default=1)
     return ap
 
 
@@ -589,6 +694,33 @@ def selftest():
     many, t2 = run(x, lens, o)
     assert t1["ranges"] == 1 and t2["ranges"] > 4 and (one == many).all(), (t1["ranges"], t2["ranges"], (one != many).sum())
     assert t2["gapped skipped"] > 0, dict(t2)
+    # one range at a time on the host (groups of 1), ranges split over 3 tasks, the sequences staged a range at a
+    # time (on a GPU): the same clusters
+    global STAGE
+    o.host_gb, STAGE = 1e-9, True
+    staged, t3 = run(x, lens, o, tasks=3)
+    STAGE = False
+    assert (staged == many).all(), (staged != many).sum()
+    # the parts, through files, from a FASTA: the same clusters and output
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
+    d = Path(tempfile.mkdtemp())
+    (d / "in.faa").write_text("".join(f">s{i}\n{q}\n" for i, q in enumerate(fam)))
+    py = [sys.executable, __file__]
+    opts = "--id 0.3 --alph 13 -k 5 -m 30 --adj 3 --passes 2 --rounds 2 --band 8 --gmin 30 --range-rows 4000".split()
+    run_ = lambda *v: subprocess.run([*py, *map(str, v)], check=True, capture_output=True)  # noqa: E731
+    run_(d / "in.faa", d / "all.tsv", *opts)
+    run_("--part", "prep", d / "in.faa", d / "w")
+    nm, xr, lr = read(d / "in.faa", block=1000)  # records cut across blocks
+    assert nm == [f"s{i}" for i in range(len(fam))] and (xr == x).all() and (lr == lens).all()
+    for r in range(2):
+        for k in range(2):
+            run_("--part", "edges", d / "w", "--round", r, "--task", k, "--tasks", 2, *opts)
+        run_("--part", "cover", d / "w", *([d / "parts.tsv"] if r else []), "--round", r, "--tasks", 2, *opts)
+    assert (np.load(d / "w" / "centre1.npy") == many).all()
+    assert (d / "all.tsv").read_text() == (d / "parts.tsv").read_text()
     assert seen([np.array([2, 5, 9])], np.array([1, 5, 9, 10])).tolist() == [False, True, True, False]
     ch = []
     for k in range(1, 9):
@@ -598,26 +730,82 @@ def selftest():
     print(f"selftest ok ({'GPU' if xp is not np else 'numpy'})")
 
 
+def ids_of(a, names, n):
+    """The names to write: the FASTA's, or with --keys the MMseqs2 DB's keys."""
+    import duckdb
+    ids = np.array(names) if names else duckdb.sql(
+        f"SELECT k FROM read_csv('{a.keys}', delim='\t', header=false, names=['k', 'o', 'l'])").fetchnumpy()["k"]
+    assert len(ids) == n, f"{a.keys}: {len(ids)} entries, {n} sequences"
+    return ids
+
+
+def write(out, ids, centre):
+    """representative, member: a cluster's rows together, its representative first."""
+    import duckdb
+    n = len(centre)
+    o = np.lexsort([np.arange(n), np.arange(n) != centre, centre])
+    tab = {"r": ids[centre[o]], "m": ids[o]}  # noqa: F841 (read by DuckDB)
+    duckdb.sql(f"COPY (SELECT * FROM tab) TO '{out}' (FORMAT csv, DELIMITER '\t', HEADER false, QUOTE '')")
+
+
+def report(what, n, t, centre=None):
+    import resource
+    import sys
+    t = dict(t)
+    devn = xp.cuda.runtime.getDeviceProperties(0)["name"].decode() if xp is not np else "CPU (numpy)"
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20)
+    head = [f"{n:,} pieces"]
+    for k, unit in (("edges", "edges scored"), ("kept", "kept")):
+        if k in t:
+            head.append(f"{int(t.pop(k)):,} {unit}")
+    if centre is not None:
+        head.append(f"{len(np.unique(centre)):,} clusters")
+    if "ranges" in t:
+        head.append(f"{int(t.pop('ranges'))} hash ranges")
+    head.append(f"host peak {peak:.1f} GB")
+    print(f"{devn} {what}: " + ", ".join(head) + "; s " + ", ".join(
+        f"{k} {int(v):,}" if k.startswith(("gapped", "sequences")) else f"{k} {v:.1f}" for k, v in t.items()), flush=True)
+
+
 def main():
+    from pathlib import Path
     a = parser().parse_args()
     if not a.inp:
         return selftest()
-    import duckdb
+    t = defaultdict(float)
     t0 = now()
+    if a.part == "prep":  # IN.faa DIR
+        d = Path(a.out)
+        d.mkdir(parents=True, exist_ok=True)
+        names, x, lens = read(a.inp, names=not a.keys, out=d / "x.npy")
+        x.flush()
+        np.save(d / "lens.npy", lens)
+        np.save(d / "ids.npy", ids_of(a, names, len(lens)))
+        t["read"] = now() - t0
+        return report("prep", len(lens), t)
+    if a.part:  # edges: DIR; cover: DIR [OUT.tsv]
+        d = Path(a.inp)
+        lens = np.load(d / "lens.npy")
+        prev = np.load(d / f"centre{a.round - 1}.npy") if a.round else None
+        sub = None if prev is None else np.unique(prev)
+        n = len(lens) if sub is None else len(sub)
+        if a.part == "edges":
+            acc = pairs(np.load(d / "x.npy", mmap_mode="r"), lens, sub, a, a.round * a.passes, t, a.task, a.tasks)
+            np.save(d / f"acc{a.round}_{a.task}.npy", np.unique(np.concatenate(acc)) if acc else np.zeros(0, np.int64))
+            return report(f"edges round {a.round} task {a.task}/{a.tasks}", n, t)
+        c = cover1(lens if sub is None else lens[sub], [np.load(d / f"acc{a.round}_{k}.npy") for k in range(a.tasks)], t)
+        centre = c if sub is None else sub[c][np.searchsorted(sub, prev)]
+        np.save(d / f"centre{a.round}.npy", centre)
+        if a.out:
+            write(a.out, np.load(d / "ids.npy"), centre)
+        return report(f"cover round {a.round}", n, t, centre)
     names, x, lens = read(a.inp, names=not a.keys)
-    ids = np.array(names) if names else duckdb.sql(
-        f"SELECT k FROM read_csv('{a.keys}', delim='\t', header=false, names=['k', 'o', 'l'])").fetchnumpy()["k"]
-    assert len(ids) == len(lens), f"{a.keys}: {len(ids)} entries, {len(lens)} sequences"
-    t_read = now() - t0
-    centre, t = run(x, lens, a)
-    n = len(lens)
-    o = np.lexsort([np.arange(n), np.arange(n) != centre, centre])  # by cluster, its representative first
-    tab = {"r": ids[centre[o]], "m": ids[o]}
-    duckdb.sql(f"COPY (SELECT * FROM tab) TO '{a.out}' (FORMAT csv, DELIMITER '\t', HEADER false, QUOTE '')")
-    devn = xp.cuda.runtime.getDeviceProperties(0)["name"].decode() if xp is not np else "CPU (numpy)"
-    print(f"{devn}: {n:,} pieces, {int(t.pop('edges')):,} edges scored, {int(t.pop('kept')):,} kept, "
-          f"{len(np.unique(centre)):,} clusters, {int(t.pop('ranges'))} hash ranges; s read {t_read:.1f}, "
-          + ", ".join(f"{k} {v:.1f}" if not k.startswith(("gapped", "sequences")) else f"{k} {int(v):,}" for k, v in t.items()), flush=True)
+    ids = ids_of(a, names, len(lens))
+    t["read"] = now() - t0
+    centre, t2 = run(x, lens, a, a.tasks)
+    t.update(t2)
+    write(a.out, ids, centre)
+    report("all", len(lens), t, centre)
 
 
 if __name__ == "__main__":

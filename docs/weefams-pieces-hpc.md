@@ -678,6 +678,186 @@ The test used the pfam sample at a fraction of 0.08 (1.5 M pieces), on the lapto
 | 30% rung `cluster -s 4`, per shard | 180–2,000 | 3.5–40 h | GPU (gpuclust); CPU `RUNG30=linclust` meanwhile |
 | join (13-letter Linclust over ~8 × 2–3 × 10⁸ representatives) | ~600–1,000 | ~12–20 h | GPU (gpuclust) |
 
+### GPU trial at 1/64, `RUNG30=gpuclust`, 4 shards (2026-12-08)
+
+`FRAC=0.015625 SHARDS=4 RUNG30=gpuclust`, on real MGnify proteins. It ran end to end: chop, 4 shards, join and
+names in ~6.5 h, of which chop was 3.7 h. The shards got two H200 NVL and two L40S cards, by `--gres=gpu:1`. There
+is no `RUNG30=cluster` run at this fraction yet, so no quality or cost comparison.
+
+**Sizes:**
+
+| level | in | out | out / in |
+| --- | ---: | ---: | ---: |
+| pieces (from 25,957,993 proteins) | | 70,208,495 | |
+| Linclust 50%, per shard | ~17.55 M | ~12.93 M | 0.737 |
+| gpuclust 30%, per shard | ~12.93 M | ~6.72 M | 0.520 |
+| gpuclust join | 26,877,213 | 22,528,494 | 0.838 |
+
+- **Real pieces are much less redundant than the pfam sample.** At 50%, 74% stay, against 33% on the pfam sample;
+  at 30%, 52% of those stay, against 47%.
+- **At full scale this gives:**
+  - ~4.5 × 10⁹ pieces (64× this run), so ~5.6 × 10⁸ per shard of 8;
+  - ~4.1 × 10⁸ consensus pieces per shard into the 30% rung (32× a trial shard);
+  - ~1.7 × 10⁹ representatives into the join.
+- **The join merges little at 1/64:** 16% fewer clusters, and 13.4 M of the 22.5 M clusters are singletons. At full
+  density it will find more neighbours across shards.
+
+**Per shard** (wall s; CPU s for MMseqs2; the four shards ranged as shown):
+
+| stage | H200 NVL | L40S | full shard (× 32), H200 |
+| --- | ---: | ---: | ---: |
+| Linclust 50% | 135–250 (4,900–5,000 CPU-s) | 333 (5,700 CPU-s) | ~45–50 CPU-h, 1–3 h |
+| align + profile + consensus | 66–70 | 76 | ~40 min |
+| gpuclust 30% | 522–543 | 868–939 | ~4.7 h if linear; ~13 h as the code is (k-mers, below) |
+| of which score | 441–466 | 691–766 | |
+| of which k-mers + edges | 28–31 | 112–115 | |
+| gpuclust host peak RSS | 8.4–8.6 GB | 8.4 GB | ~270 GB |
+
+The join (H200 NVL) took 927 s for 26.9 M sequences: score 728, k-mers 139, cover 11; host peak RSS 13.8 GB.
+
+**What scaled and what didn't:**
+- **Scoring is 4.6× the A100 sample's cost per sequence** (34 µs against 7.4), on a faster card. Two causes:
+  - **Edges per sequence doubled:** 371 at 26 hash ranges, against 191 at 1 range on the pfam sample (different
+    data, so partly that). An edge reached through k-mers in several ranges is scored in each.
+  - **Host work inside the score stage:** the banded step's skip lists (143 M edges skipped and 70.5 M banded per
+    shard) are sorted and merged in numpy on one thread.
+  - Edges per sequence have a ceiling (each piece's m k-mers × passes × (1 + adj), ~400 a round), so a full shard's
+    ~830 ranges should cost at most ~1.6× more per sequence. That is linear, but it wastes about half the scoring.
+- **The k-mer step grows as pieces × hash ranges, not linearly.** For each range, `run1` hashes every piece again
+  and keeps the k-mers in that range. The ranges grow with the pieces, so the step grows with the square of the
+  pieces (28–31 s for 26 ranges here).
+  - A full shard has 32× the pieces and ~830 ranges at `--range-rows 5e7`: ~8.8 h of hashing on an H200.
+  - The join has 63× the pieces and ~3,400 ranges: weeks.
+  - The 499k sample had 1–2 ranges, so it didn't show this.
+- **The L40S is 1.6× slower than the H200** overall, and 4× slower on the k-mer sort, which is bandwidth-bound
+  (0.86 against 4.8 TB/s). A full shard's 41 GB of sequences doesn't fit on its 48 GB with the 16 GB margin, so it
+  would gather rows on the host and be slower still. Full shards need an 80 GB card or larger (`GRES`).
+- **Host memory is ~660 B a sequence for a shard and ~510 for the join,** against the ~160 I estimated.
+  - A full shard then needs ~270 GB, above the shard job's 256 GB.
+  - The join needs ~870 GB for its ~1.7 × 10⁹ representatives, above the final job's 512 GB.
+  - The join is also past the edge key's exact range (~3 × 10⁸).
+  - Its sequences (170 GB) don't fit on any one card, so it would gather rows on the host.
+  - It would take ~16 h at the trial's rate per sequence, before those slowdowns.
+- **Chop is 3.7 h at any fraction** (2,000 CPU-s: it waits on reading the release).
+
+**Before a full run:**
+1. **Where the host memory goes.**
+   - The FASTA is now read in 256 MB blocks, into a memory-mapped `x.npy` (`gpuprep`).
+   - Each part prints its host peak (`host peak … GB`), and `stages*.tsv` records it per stage. The next trial shows
+     what is left.
+2. **The join at 1.7 × 10⁹:** built as "The full join", next. Next, a GPU trial with the join on several GPUs.
+3. **A deduplication of ungapped edges across ranges,** to halve scoring at full scale.
+4. **The `RUNG30=cluster` run at 1/64,** for quality and for `cluster -s 4`'s real growth:
+   `FRAC=0.015625 SHARDS=4 RUNG30=cluster OUT=c0.015625 bash run.sh`.
+5. **`--nv` only for the shard and final jobs.** The chop job on a CPU node warns "Could not find any nv files"
+   (harmless).
+
+### The full join: gpuclust in three parts (built 2026-12-08, not yet run on a GPU)
+
+The join clusters ~1.7 × 10⁹ shard representatives at 30% (8 shards × ~2.1 × 10⁸). Run as one `gpuclust` job, as
+now, it breaks five ways:
+
+| limit | the join | why |
+| --- | --- | --- |
+| hashing | ~3,400 ranges × 1.7 × 10⁹ pieces: weeks | every piece is hashed again for each range |
+| sequences on the device | 170 GB | larger than any one card (H200: 141 GB) |
+| row gathers on the host | ~1.7 × 10¹² rows | 4 for each of ~8 × 10¹¹ edges, one numpy thread |
+| host RAM | ~870 GB at 510 B a sequence | the final job has 512 GB |
+| edge key | wraps past ~3 × 10⁸ pieces | (member·n + centre)·199 + diagonal in 64 bits |
+
+**Joining shards in pairs fixes none of this cheaply.**
+- 28 pair jobs of ~4.3 × 10⁸ representatives each fit on a card one at a time, but cost ~7× the work: each
+  representative is in 7 pairs.
+- Each pair job still has the hashing problem.
+- The accepted pairs still need one global cover at the end.
+
+**The design: split `gpuclust` where its work is already independent.**
+- Hash ranges never share a k-mer group, so the ranges' edges can be found on different GPUs.
+- Only the cover needs every pair, and it already runs on the host.
+
+1. **`--part prep`** (a CPU job, with a GPU for the cutoffs):
+   - Read the FASTA in pieces into `x.npy` (n × 100 uint8), `lens.npy` and `keys.npy`, without the reader's whole-file
+     temporaries.
+   - One hashing pass per pass on the GPU gives each piece's cutoff, the m-th lowest hash (`cut.npy`, 8 B a piece
+     a pass).
+2. **`--part edges --task t --tasks K`** (a Slurm array of K GPU jobs, each with all of `x.npy` memory-mapped):
+   - **Ranges in groups.** Hash every piece once per group of ranges, not once per range. Copy each range's
+     selected k-mer rows (hash 8 B, piece 4 B, position 1 B) to host buckets, up to a host budget (~150 GB, about
+     50 ranges at 3 × 10⁸ rows). The join's hashing drops from ~3,400 passes over the pieces to ~12, and a full
+     shard's from ~830 to ~3.
+   - **Ranges sized to the card:** `--range-rows` from the device's free memory, ~3 × 10⁸ on 80 GB, not 5 × 10⁷.
+   - **Per range, as now:** sort, edges, deduplication.
+   - **Then stage the range's pieces.** The unique pieces of the range's edges (~2.7 × 10⁸ at most) go to the
+     device once, and the edges are renumbered into them. The fused kernels score from the device.
+   - **This replaces the 4 row gathers an edge with ~1 a piece a range.**
+   - **Keys:**
+     - The accepted pair key, min·n + max, is exact in 64 bits up to n = 4.3 × 10⁹.
+     - The banded-edge key becomes a 64-bit hash of (pair, diagonal). At ~10¹⁰ keys it collides a few hundred times
+       in all: a few edges skipped, no wrong pairs.
+   - **Output:** each task writes its accepted pair keys (`acc_t.npy`, uint64).
+3. **`--part cover`** (a CPU job with 512 GB):
+   - Take the unique union of the `acc_t`, then degrees, rank and the greedy cover, as now.
+   - Write `centre.npy`. For round 2, run steps 1–3 again over the centres with new seeds, then compose.
+
+**Shards use the same parts with K = 1** (or more), which removes their hashing problem too. `pieces.py` runs the
+three parts as stages. `pieces30/run.sh` gets the join's prep, edges array and cover as jobs between the shards and
+the names.
+
+**Expected cost of the join,** from the trial's per-sequence rates on an H200 NVL:
+
+| part | work | GPU-h | wall |
+| --- | --- | ---: | --- |
+| prep | read 170 GB, one hashing pass a pass | < 1 | ~1 h (IO) |
+| edges: hashing, sort, edges | ~12 passes over the pieces, ~1.7 × 10¹¹ k-mer rows | ~2–3 | |
+| edges: staging | ~2.7 × 10⁸ pieces a range, ~570 ranges | ~2 | |
+| edges: scoring | ~8 × 10¹¹ edges, the trial's 27 µs a sequence | ~13 | |
+| edges, all, K = 8 GPUs | | ~17–18 | ~2.5 h |
+| cover | ~2 × 10⁹ pairs, numpy | CPU | ~1–2 h, ~250 GB |
+| round 2 over the centres | ~0.7× the above | ~12 | ~3 h |
+
+So ~30 GPU-h and ~7–8 h of wall time for the join on 8 GPUs. A full shard is ~4–5 h on one 80 GB card with the
+hashing fixed. The whole 30% clustering is ~3 GPU-days.
+
+**Host RAM of an edges task:**
+- `x.npy` (170 GB, page cache, shared by the tasks on a node);
+- cutoffs (27 GB);
+- the k-mer buckets (≤ 150 GB);
+- the task's banded keys (~10 GB).
+
+That is ~360 GB, so a 512 GB node. With a lower bucket budget there are more groups, and hashing grows in step.
+
+**What was built,** as designed, with these differences:
+- **No separate cutoff step.** Each edges task computes the cutoffs itself: one hashing pass per pass, cheaper than
+  a job.
+- **The parts run inside the existing jobs.** In `pieces.py`, every shard's 30% rung and the join run the parts as
+  stages: `gpuprep`, then for each round `gpuedges{r}` and `gpucover{r}`.
+  - `gpuedges` runs one task per GPU the job has (`CUDA_VISIBLE_DEVICES`), at once.
+  - The join gets its GPUs from `GRES_FINAL` in `pieces30/run.sh` (default `GRES`), e.g. `gpu:h200:4`.
+  - Each task's bucket budget is a quarter of the job's memory, divided between the tasks.
+- **There are always at least as many hash ranges as tasks,** so every GPU has work.
+- **`--nv` only for the shard and final jobs.**
+
+**Checked on the Mac** (numpy, and the C build of the kernels):
+- **The self-test** gives the same clusters through:
+  - 1 range and many;
+  - groups of one range;
+  - 3 tasks;
+  - staging a range at a time (on a GPU);
+  - the parts through files.
+
+  The reader is also checked with records cut across blocks.
+- **The 30% sample through 25 ranges, groups of 2 and 2 tasks:** the same 233,041 clusters.
+  - Edges +14% (109 M against 95.6 M): the repeats across ranges.
+  - Hashing takes 131 s against 167 s with 1 range.
+- **The 4-shard pipeline on the pfam subset with 2 tasks** (`CUDA_VISIBLE_DEVICES=0,1`): 224,529 clusters, reach 0.890,
+  purity 0.810, against 224,862, 0.889 and 0.811 with the single-process gpuclust. The difference comes from
+  Linclust 50%, which differs between runs (302,419 against 302,012 on shard 0).
+
+**Ceilings, ponytail:**
+- Repeats across ranges (+~2× edges) are not deduplicated across tasks.
+- The cover is single-threaded numpy (a CuPy cover if it shows).
+- The staging gathers are single-threaded numpy (threads over chunks if they show).
+
 ## Steps on the HPC
 
 Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs at `<base>/weefams_runs/weefams/`.
