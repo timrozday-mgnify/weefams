@@ -27,7 +27,7 @@ SHARDS=${SHARDS:-8} OUT=${OUT:-out} FRAC=${FRAC:-1}
 sif=../weefams_0.16.sif
 [[ -f $sif ]] || { echo "no $sif: run 00-container first" >&2; exit 1; }
 
-if [[ -z ${SLURM_JOB_ID:-} ]]; then  # submit the three jobs (sizes for the full run: docs/weefams-pieces-hpc.md)
+if [[ -z ${PART:-} ]]; then  # not one of the three jobs (even inside an allocation, or under sbatch): submit them (sizes for the full run: docs/weefams-pieces-hpc.md)
     export RELEASE CLUSTERS SHARDS OUT FRAC RUNG30=${RUNG30:-cluster}
     gpu=() && [[ $RUNG30 != gpuclust ]] || gpu=(--gres="${GRES:-gpu:1}")
     c=$(sbatch --parsable --export=ALL,PART=chop --cpus-per-task=32 --mem=128G --time=1-00:00:00 run.sh)
