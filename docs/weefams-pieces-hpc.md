@@ -462,6 +462,8 @@ cluster counts match the Mac's exactly (476,604 and 233,041), and the self-test 
 | 30%, 499k consensus, 9.6 × 10⁷ edges, 3.7 M banded | 1.0 | 1.1 | 38.4 | 0.8 | 41 s | ~810 s | 20× |
 | 50%, sequences and lengths on the device (2026-12-08, second run) | 2.6 | 1.1 | 9.7 | 7.1 | 20 s | ~470 s | 23× |
 | 30%, the same | 1.0 | 1.0 | 16.1 | 0.8 | 19 s | ~810 s | 43× |
+| 50%, fused scoring kernels (third run) | 2.7 | 1.0 | 4.7 | 7.1 | 15.5 s | ~470 s | 30× |
+| 30%, the same | 0.9 | 1.0 | 3.7 | 0.8 | 6.4 s | ~810 s | 127× |
 
 - **The k-mers and their sort are done:** 130–190× the Mac, about a second.
 - **Scoring is only 6–16× the Mac, and now 80–95% of the time:** ~3 M edges a second, where an A100 should
@@ -483,6 +485,12 @@ cluster counts match the Mac's exactly (476,604 and 233,041), and the self-test 
 - **What's left is CuPy's many small kernels:** ~100 steps of ~10 kernels for each chunk ungapped, and ~2,000 a
   chunk row banded. One fused kernel for both scorings (a thread per edge, the band in registers) is the next
   upgrade, now that it would show.
+
+**Third run, with the fused scoring kernels** (same clusters; the self-test checks the CUDA kernels against CuPy):
+- **Scoring is 2× faster at 50% (4.7 s) and 4.4× at 30% (3.7 s).** The 30% run takes 6.4 s, 127× one numpy thread.
+- **At 50% the host's cover is now the largest stage:** 7.1 of 15.5 s, numpy on one thread.
+- **At 30% no stage dominates:** reading the input, the k-mers and the cover are about a second each, scoring
+  3.7 s.
 
 **Even on CPUs it is linear.** Per full shard (7.9 × 10⁸ pieces, × 1.5 for HPC cores, one numpy thread per
 hash-range bucket):
@@ -515,7 +523,7 @@ Per task, where each should run:
    - The log says which: `sequences on device 1` or `0`.
    - The Kadane loop now reads contiguous rows of a transposed score array, not strided columns.
    - On the Mac (numpy) the 30% sample gives the same clusters (233,041) and edges, and scores in 540 s instead of 600.
-   - **Fused scoring kernels: written** (2026-12-08), to be measured with a third benchmark run.
+   - **Fused scoring kernels: done** (2026-12-08). Measured on the A100: scoring 2× faster at 50% and 4.4× at 30%.
      - `ungapped` and `banded` in `gpuclust.py`'s `KSRC` run as one thread per edge, one launch per chunk of
        4 M edges, in place of ~1,000 and ~2,000 small CuPy kernels.
      - The same C source compiles with NVRTC on the GPU, and with `cc` on a CPU for the self-test.
@@ -571,20 +579,27 @@ Per task, where each should run:
    - Check quality on the pfam subset, where Pfam scores it.
 7. ~~Close the last 0.9 points of reach~~: done, with two hash passes (reach 0.883, as `cluster -s 4`).
 
-**Full-scale estimate from the A100 benchmark** (linear from the 499k 30% run: 41 s at first, 19 s with item 2):
-- **With item 2:**
+**Full-scale estimate from the A100 benchmark** (linear from the 499k 30% run: 41 s at first, 19 s with the sequences
+on the device, 6.4 s with the fused kernels):
+- **With the fused kernels (the code now):**
+  - A shard's 30% rung takes ~1.7 h on one A100 80GB (941 × 6.4 s), with the sequences (47 GB) on the device:
+    4× faster than 13-letter Linclust on a 64-core node (~7 h), and 2–24× faster than `cluster -s 4` (3.5–40 h).
+  - All 8 shards take ~14 GPU-h.
+  - The join (~1.6–2.4 × 10⁹ representatives) would take ~6–9 h at the same rate. But its sequences
+    (160–240 GB) don't fit on the card, so it gathers rows on the host for each chunk and will be slower. It also
+    needs 260–380 GB of host RAM, and is past the edge key's exact range (~3 × 10⁸).
+  - The whole 30% clustering is about a GPU-day, as first estimated.
+- **Before the fused kernels, with item 2's first step:**
   - A shard's 30% rung (~4.7 × 10⁸ consensus pieces, 941× the benchmark) takes ~5 h on one A100 80GB, with the
     sequences (47 GB) on the device. That compares with ~7 h for 13-letter Linclust on a 64-core node, and 3.5–40 h
     for `cluster -s 4`. Before item 2 it was ~11 h.
   - The join (~1.6–2.4 × 10⁹ representatives) takes ~17–25 h if its scoring kept that rate. But its sequences
     (160–240 GB) don't fit on the card, so it falls back to host gathers and will be slower. It also needs 260–380 GB
     of host RAM, and is past the edge key's exact range.
-- **With the fused scoring kernel** (item 2's next step), if scoring drops to the k-mer step's few seconds:
-  - a shard takes ~1–1.5 h, with the cover on the host as the next limit;
-  - the whole 30% clustering takes under a GPU-day.
 - **Not yet known at scale:**
-  - the ungapped repeats across hash ranges. A full shard at the default `--range-rows 5e7` has ~940 ranges; on an
-    80 GB card, `5e8` gives ~94;
+  - the ungapped repeats across hash ranges. A full shard at the default `--range-rows 5e7` has ~940 ranges.
+    Beside the shard's 47 GB of sequences, an 80 GB card has ~30 GB left, so `--range-rows` can rise only as far as
+    that allows;
   - the host RAM of the join.
 
   A `pieces30` trial with `RUNG30=gpuclust` measures both.
@@ -724,7 +739,8 @@ Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs 
      - for each run, the clusters (the Mac's numpy gave 476,604 at 50% and 233,041 at 30%) and wall seconds per
        stage.
    - Bring the log back: it settles items 1–2 of "GPU 30% clusters for all of MGnify". First run 2026-12-08, an
-     A100 80GB: counts as the Mac's, 53 s at 50% and 41 s at 30%; 20 s and 19 s with the sequences on the device.
+     A100 80GB: counts as the Mac's, 53 s at 50% and 41 s at 30%; 20 s and 19 s with the sequences on the device;
+     15.5 s and 6.4 s with the fused kernels.
 
 **Resubmitting** a fraction resumes after its last finished stage. To rerun one from the start, delete its
 directory.
