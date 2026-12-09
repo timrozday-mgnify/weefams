@@ -858,6 +858,119 @@ That is ~360 GB, so a 512 GB node. With a lower bucket budget there are more gro
 - The cover is single-threaded numpy (a CuPy cover if it shows).
 - The staging gathers are single-threaded numpy (threads over chunks if they show).
 
+### Second GPU trial at 1/64: gpuclust in parts, A100 80GB PCIe (2026-12-09)
+
+`FRAC=0.015625 SHARDS=4 RUNG30=gpuclust OUT=g0.015625p GRES=gpu:a100:1 GRES_FINAL=gpu:2`, 16 cores and 64 GB a job
+(`--host-gb 16` a shard, 8 a join task). Results in `data/review/pieces30_results2/`.
+
+**Clusters as before:** 22,527,224 (22,528,494 in the first trial). Shards at 50% differ by a few thousand
+(Linclust varies between runs), and at 30% by as much.
+
+**Per shard** (wall s, the four shards):
+
+| part | round 0 | round 1 |
+| --- | ---: | ---: |
+| gpuprep | 20 (host 4.7 GB) | |
+| gpuedges | 548–564 | 58–101 |
+| of which k-mers + edges | 20–24 | 11 |
+| of which score | 503–519 | 40–83 |
+| edges scored | 3.10 × 10⁹ (240 a piece), 26 ranges | 1.69 × 10⁹, 15 ranges |
+| host peak | 23.0 GB | 14.4 GB |
+| gpucover | 44–47 (26.6 M pairs) | 15 (1.2 M pairs) |
+
+gpuclust is ~740 s a shard, against 522–543 s single-process on an H200 NVL. The k-mer step is fixed: 20–24 s for
+26 ranges in 2 groups, against 28–31 on the H200 and 112 on the L40S.
+
+**The join on 2 A100s:** 747 s in all (prep 41, edges 278 + 351, covers 33 + 44), against 927 s on one H200. Host
+peak 22 GB a task, 2.4 GB for the cover.
+
+**What the numbers show:**
+- **Round 0 in the shards scores at ~6 M edges/s,** against 14–18 M in the join and 20–42 M in round 1 on the same
+  cards. Round 0 in the shards accepts the most pairs (26.6 M, against 5.8 M in the join round 0). The score stage
+  takes the unique accepted keys on the host, single-threaded, twice per range. Shard 2's round 1 took 40 s against
+  81–83 s for identical work, which also points at host work or the node, not the kernels. This is a likely cause,
+  not yet measured: the score timer covers both kernels and host keys.
+- **The hash ranges are skewed (a bug).** The range of a k-mer is the top bits of its pass-0 hash, and pass 0 keeps
+  each piece's lowest hashes, so pass-0 rows pile into the low ranges. In a simulation with the code's hashes,
+  89% of pass-0 rows fall in the lower half of the ranges, and the lowest range has 2.1× the mean. As a result:
+  - **The join's tasks are unbalanced:** task 0 scored 4.31 × 10⁹ edges, against 2.70 × 10⁹ for task 1 (1.6×). With 4
+    tasks, task 0 would set the wall time.
+  - **The bucket budget overshoots:** a shard's host peak is 23 GB on a 16 GB budget.
+  - **The fix:** take the range from the low 32 bits instead (balanced in the same simulation). The edges and
+    clusters are unchanged, because a k-mer group stays in one range.
+- **Chop took 4.6 h** (16,577 s), against 3.7 h before.
+
+**Full-scale estimate, A100 80GB, the code as run** (× 32 a shard, × 63 the join; repeats across ranges up to
+1.6× at ~830 ranges):
+- **A shard's gpuclust:** ~6–9.5 h.
+  - Round 0 scoring is 4.5–7 h of this.
+  - Round 1 is ~1 h, the covers ~0.5 h, hashing (9 groups at `--host-gb` 64) ~0.5–1 h.
+- **Host memory of a shard:** ~150 GB. That is the buckets (64 GB budget, ×1.4 for the skew), cutoffs 7 GB, banded
+  keys ~40 GB and accepted keys ~7 GB. It fits in 256 GB.
+- **The join:** ~1,000 GPU-s in the trial, so ~18–28 GPU-h, plus staging (the join's 170 GB of sequences don't fit on
+  a card).
+  - Covers ~1.5 h and prep ~0.7 h.
+  - On 4 balanced GPUs that is ~7–9 h. With the skew, task 0 of 4 is ~1.5× the mean.
+  - Host memory is ~100 GB a task (buckets 32 × 1.4, cutoffs 27, banded keys ~28), so ~400 GB of 512.
+- **If round 0's scoring is host-bound and goes to the device,** a shard drops to ~3–4 h.
+
+**Fixed after the trial (2026-12-09):**
+- **Ranges from the low 32 bits of the pass-0 hash.**
+- **The accepted keys made unique on the device** (`cupy.unique`), not on the host.
+- **The score timer split in two:**
+  - `score`: the kernels and the device work;
+  - `keys`: the host's skip lists, with their merges and lookups.
+
+  The next run shows which one round 0 spends its time in.
+- **Checked on the Mac:**
+  - The self-test passes.
+  - The 30% sample through 25 ranges, as parts with 2 tasks, gives the same 233,041 clusters.
+  - The tasks are now balanced: 37.5 M and 40.9 M edges in round 0, 15.6 M and 15.5 M in round 1.
+
+### GPU efficiency: measuring it, and the first changes (2026-12-09)
+
+**Estimated from the trials** (not yet measured):
+- **GPU busy time:** the GPUs do work in ~25% of the GPU-hours a run holds.
+  - The shard jobs hold their GPU through 2–4 h of CPU stages (Linclust, consensus).
+  - The final job holds 4 GPUs through ~6 h of CPU stages (concat, compose, names).
+  - The host's key work runs between the kernels.
+- **Kernel efficiency:** while busy, the kernels use ~1–5% of the card's peak.
+  - The rate: ~2 × 10⁹ cell updates a second (~20 M edges/s × ~100 columns).
+  - Each thread reads its two sequences a byte at a time, from scattered rows.
+
+**Measuring it:**
+- **Utilisation log:** each GPU job logs `nvidia-smi` every 15 s to `$OUT/gpu_<job>_<task>.csv` (utilisation, memory, power, SM clock). Match it to the stage times in `stages*.log`.
+- **Timers:** `gpuclust` edges report:
+  - `kernels`: the scoring kernels alone, synchronised;
+  - `score`: the kernels plus the rest of the device work;
+  - `keys`: the host's skip lists.
+- **Profiling one range:** `nsys profile -o r0 python explore/gpuclust.py --part edges DIR --round 0 --task 0 --tasks 1 ...` on an existing `gpuprep` directory. It needs `nsys` on the node; it is not in the image.
+
+**CPU stages out of the GPU jobs** (`pieces.py ladder --phase`; `pieces30/run.sh` with `RUNG30=gpuclust`):
+
+| job | GPU | what it does |
+| --- | --- | --- |
+| `shard` (array) | none | createdb, Linclust 50%, consensus, FASTA, `gpuprep` (`--phase pre`) |
+| `shardgpu` (array, `aftercorr`) | `GRES` | edges and covers, then the shard's names (`--phase gpu`) |
+| `final` | none | the representatives, concat, FASTA, `gpuprep` |
+| `finalgpu` | `GRES_FINAL` | the join's edges and covers |
+| `finalpost` | none | tsv2db, levels, compose, summary (`--phase post`) |
+
+- **Resources:** each GPU job has `CPUS_GPU=16` cores, with the memory and time limit of its CPU job.
+- **Resuming:** each job resumes after the last finished stage, as before.
+- **Safety check:** `post` refuses to run gpuclust without a GPU.
+- **GPU-hours:** at full scale this saves ~25 GPU-h on the shards and ~25 on the final job. The GPU is then held only for the edges and the covers.
+- **Fixed in passing:** each consensus now has its own `work/<stage>` directory. Before, the shard tasks running at once shared `work/aln` and `work/prof`.
+
+**Faster kernels.** The outputs are the same, checked against numpy in the self-test. The test now includes row widths that are not a multiple of 8, and band ±16.
+- **Sequences read 8 bytes at a time:** each thread keeps the aligned word, so a row costs ~13 memory requests, not ~100.
+- **The ungapped scan covers the overlap only:**
+  - outside the overlap every column scored −100, so the result is the same;
+  - before, every scan was the full row width.
+- **The banded rows cover only where the band has a valid cell.** The previous row and the current one sit in two buffers that swap each row; the per-row copy is gone.
+- **BLOSUM62 in shared memory.**
+- **On the CPU (cc), 1.5× faster ungapped and 1.2× faster banded.** On the GPU the memory requests are the larger cost, so the gain should be larger. The `kernels` timer will show it.
+
 ## Steps on the HPC
 
 Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs at `<base>/weefams_runs/weefams/`.

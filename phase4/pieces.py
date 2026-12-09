@@ -226,6 +226,10 @@ def compose(a):
     shutil.rmtree(d / "duckdb_tmp", ignore_errors=True)
 
 
+class Pause(Exception):
+    """This job's phase is done (--phase): the next job resumes after the last finished stage."""
+
+
 class Ladder:
     def __init__(self, a):
         self.a, self.d = a, Path(a.dir)
@@ -280,8 +284,8 @@ class Ladder:
 
     def consensus(self, where, db, clu, out, keys=None):
         """out: the consensus of clu's clusters (of those whose representative is in keys, if given)."""
-        mm, th, w = ["mmseqs"], ["--threads", self.a.threads], self.d / "work"
-        w.mkdir(exist_ok=True)
+        mm, th, w = ["mmseqs"], ["--threads", self.a.threads], self.d / "work" / where  # shard tasks run at once
+        w.mkdir(parents=True, exist_ok=True)
         if keys:
             self.stage(f"subdb@{where}", [*mm, "createsubdb", keys, clu, w / "clu"])
             clu = w / "clu"
@@ -302,6 +306,11 @@ class Ladder:
         self.stage(f"fasta@{where}", ["mmseqs", "convert2fasta", db, f"{out}.faa"])
         self.stage(f"gpuprep@{where}", [*py, "--part", "prep", f"{out}.faa", w, "--keys", f"{db}.index"])
         Path(f"{out}.faa").unlink(missing_ok=True)
+        a = self.a
+        if a.phase == "pre":  # the CPU job ends here; the GPU job does the edges and covers
+            raise Pause
+        if a.phase == "post" and f"gpucover{G30[G30.index('--rounds') + 1] - 1}@{where}" not in self.done:
+            raise SystemExit(f"{where}: the GPU job has not finished gpuclust (no GPU here)")
         gpus = [g for g in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if g] or [None]
         opt = [*G30, "--cov", self.a.cov, "--tasks", len(gpus)]
         # each task's k-mer buckets: a quarter of the job's memory between them (the rest: x.npy's page cache, the
@@ -315,6 +324,8 @@ class Ladder:
                        [None if g is None else {**os.environ, "CUDA_VISIBLE_DEVICES": g} for g in gpus])
             self.stage(f"gpucover{r}@{where}", [*py, "--part", "cover", w, *([f"{out}.tsv"] if r == rounds - 1 else []),
                                                 "--round", r, *opt])
+        if a.phase == "gpu" and where == "join":  # the rest of the final job needs no GPU
+            raise Pause
         shutil.rmtree(w, ignore_errors=True)
         self.stage(f"tsv2db@{where}", ["mmseqs", "tsv2db", f"{out}.tsv", out, "--output-dbtype", 6])
         Path(f"{out}.tsv").unlink(missing_ok=True)
@@ -342,6 +353,12 @@ class Ladder:
                 f.rename(out.parent / f.name.replace(Path(parts[0]).name, out.name, 1))
 
     def run(self):
+        try:
+            self.steps()
+        except Pause:
+            print(f"phase {self.a.phase} done", file=self.log, flush=True)
+
+    def steps(self):
         a, d = self.a, self.d
         me = [sys.executable, __file__]
         com = ["--threads", a.threads, "--mem-gb", a.mem_gb]
@@ -610,6 +627,9 @@ def main():
     lad.add_argument("--part", choices=["all", "chop", "shard", "final"], default="all",
                      help="all in one job, or as a SLURM pipeline: chop; then one shard per array task (--shard); then final")
     lad.add_argument("--shard", type=int, default=0)
+    lad.add_argument("--phase", choices=["all", "pre", "gpu", "post"], default="all",
+                     help="--rung30 gpuclust, a shard or final part as CPU and GPU jobs: pre (to gpuclust's edges), "
+                          "gpu (its edges and covers; a shard to its end), post (the final job's rest)")
     lad.add_argument("--join", action="store_true",
                      help="after the shards' 30%% rung, join their representatives across shards (13-letter Linclust at 30%%)")
     lad.add_argument("-s", default="4", help="the 30%% rung's sensitivity (--rung30 cluster)")

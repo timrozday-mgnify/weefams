@@ -353,57 +353,78 @@ KSRC = r"""
 #define DEV __device__
 #define KERNEL extern "C" __global__
 #define EACH(n) int k = blockIdx.x * blockDim.x + threadIdx.x; if (k < n)
+#define SUBST __shared__ int S[441]; for (int i = threadIdx.x; i < 441; i += blockDim.x) S[i] = s62[i]; __syncthreads();
 #else
 #define DEV static
 #define KERNEL
 #define EACH(n) for (int k = 0; k < n; k++)
+#define SUBST const int *S = s62;
 #endif
 #define NEG (-(1 << 20))
 #define MAXB 33
 #define ARGS const unsigned char *xm, const int *im, const unsigned char *xc, const int *ic, const int *lm, \
     const int *lc, const int *dg, const int *s62, int L, int n, int w, int *out
+typedef unsigned long long u64;
 
 DEV int mx(int a, int b) { return a > b ? a : b; }
-DEV int clip(int j, int L) { return j < 0 ? 0 : j >= L ? L - 1 : j; }
+DEV int mn(int a, int b) { return a < b ? a : b; }
+/* residue i of row b, read 8 at a time: the aligned word is kept while i walks through it (a thread's sequences
+   are scattered rows, so byte loads cost a memory request each) */
+DEV int at(const unsigned char *b, int i, u64 *addr, u64 *word) {
+    u64 u = (u64)(b + i), a = u >> 3;
+    if (a != *addr) { *addr = a; *word = *(const u64 *)(a << 3); }
+    return (int)((*word >> ((u & 7) * 8)) & 255);
+}
 
 KERNEL void ungapped(ARGS) {  /* Kadane on the diagonal: out = segment length, its identities, overlap, its
-                                 identities, segment score */
+                                 identities, segment score. Over the overlap only: outside it every column
+                                 scored -100, so a segment starts at the overlap's first column */
+    SUBST
     EACH(n) {
         const unsigned char *p = xm + (long long)im[k] * L, *q = xc + (long long)ic[k] * L;
-        int d = dg[k], cur = 0, st = 0, idst = 0, best = 0, bs = 0, be = 0, sid = 0, idn = 0, ov = 0;
-        for (int t = 0; t < L; t++) {
-            int j = t + d, ok = t < lm[k] && j >= 0 && j < lc[k], c = q[clip(j, L)];
-            idn += ok && p[t] == c;
-            ov += ok;
-            cur += ok ? s62[p[t] * 21 + c] : -100;
+        int d = dg[k], t0 = mx(0, -d), t1 = mn(lm[k], lc[k] - d), cur = 0, st = t0, idst = 0, best = 0, bs = 0, be = 0;
+        int sid = 0, idn = 0;
+        u64 pa = ~0ULL, pw = 0, qa = ~0ULL, qw = 0;
+        for (int t = t0; t < t1; t++) {
+            int a = at(p, t, &pa, &pw), c = at(q, t + d, &qa, &qw);
+            idn += a == c;
+            cur += S[a * 21 + c];
             if (cur <= 0) { cur = 0; st = t + 1; idst = idn; }
             if (cur > best) { best = cur; bs = st; be = t + 1; sid = idn - idst; }
         }
-        out[k] = be - bs; out[n + k] = sid; out[2 * n + k] = ov; out[3 * n + k] = idn; out[4 * n + k] = best;
+        out[k] = be - bs; out[n + k] = sid; out[2 * n + k] = mx(t1 - t0, 0); out[3 * n + k] = idn;
+        out[4 * n + k] = best;
     }
 }
 
 KERNEL void banded(ARGS) {  /* local, affine gaps 11 + 1, band +-w: out = member span, centre span, identities,
-                               columns of the best cell's path. ponytail: the band's rows in local memory (2.6 KB a
-                               thread at MAXB), shared memory per block if that shows */
+                               columns of the best cell's path. Rows only where the band has a valid cell (before:
+                               all H = 0; after: none). The previous and this row in two buffers, swapped a row.
+                               ponytail: the band's rows in local memory (2.6 KB a thread at MAXB), shared memory per
+                               block if that shows */
+    SUBST
     EACH(n) {
         const unsigned char *p = xm + (long long)im[k] * L, *q = xc + (long long)ic[k] * L;
-        int d = dg[k], B = 2 * w + 1, go = 11, ge = 1, best = 0, bt[4] = {0, 0, 0, 0}, bi = 0, bj = 0;
-        int Hp[MAXB], Fp[MAXB], Tp[4][MAXB], TFp[4][MAXB], H[MAXB], F[MAXB], T[4][MAXB], TF[4][MAXB];
+        int d = dg[k], B = 2 * w + 1, go = 11, ge = 1, best = 0, bt[4] = {0, 0, 0, 0}, bi = 0, bj = 0, cb = 0;
+        int Hb[2][MAXB], Fb[2][MAXB], Tb[2][4][MAXB], TFb[2][4][MAXB];
+        u64 qa = ~0ULL, qw = 0;
         for (int b = 0; b < B; b++) {
-            Hp[b] = 0; Fp[b] = NEG;
-            for (int r = 0; r < 4; r++) Tp[r][b] = TFp[r][b] = 0;
+            Hb[0][b] = 0; Fb[0][b] = NEG;
+            for (int r = 0; r < 4; r++) Tb[0][r][b] = TFb[0][r][b] = 0;
         }
-        for (int i = 0; i < L; i++) {
-            int e = NEG, te[4] = {0, 0, 0, 0}, rmax = -1, bb = 0;
+        int i1 = mn(lm[k], lc[k] - d + w);
+        for (int i = mx(0, -d - w); i < i1; i++, cb ^= 1) {
+            int *Hp = Hb[cb], *Fp = Fb[cb], *H = Hb[cb ^ 1], *F = Fb[cb ^ 1];
+            int (*Tp)[MAXB] = Tb[cb], (*TFp)[MAXB] = TFb[cb], (*T)[MAXB] = Tb[cb ^ 1], (*TF)[MAXB] = TFb[cb ^ 1];
+            int e = NEG, te[4] = {0, 0, 0, 0}, rmax = -1, bb = 0, pi = p[i];
             for (int b = 0; b < B; b++) {
-                int j = i + d + b - w, ok = i < lm[k] && j >= 0 && j < lc[k], c = q[clip(j, L)], up = b + 1 < B;
+                int j = i + d + b - w, ok = j >= 0 && j < lc[k], c = ok ? at(q, j, &qa, &qw) : 0, up = b + 1 < B;
                 int hu = up ? Hp[b + 1] : NEG, fu = up ? Fp[b + 1] : NEG, op = hu - go - ge >= fu - ge;
                 F[b] = ok ? mx(hu - go - ge, fu - ge) : NEG;  /* from above: a gap in the centre */
                 for (int r = 0; r < 4; r++) TF[r][b] = up ? (op ? Tp[r][b + 1] : TFp[r][b + 1]) : 0;
                 TF[3][b] += 1;
-                int fresh = Hp[b] <= 0, D = (fresh ? 0 : Hp[b]) + s62[p[i] * 21 + c];  /* diagonal, or start here */
-                int td[4] = {fresh ? i : Tp[0][b], fresh ? j : Tp[1][b], (fresh ? 0 : Tp[2][b]) + (p[i] == c),
+                int fresh = Hp[b] <= 0, D = (fresh ? 0 : Hp[b]) + S[pi * 21 + c];  /* diagonal, or start here */
+                int td[4] = {fresh ? i : Tp[0][b], fresh ? j : Tp[1][b], (fresh ? 0 : Tp[2][b]) + (pi == c),
                              (fresh ? 0 : Tp[3][b]) + 1};
                 if (b) {  /* along the row: a gap in the member */
                     int g = H[b - 1] - go - ge, oe = g >= e - ge;
@@ -420,10 +441,6 @@ KERNEL void banded(ARGS) {  /* local, affine gaps 11 + 1, band +-w: out = member
             if (rmax > best) {
                 best = rmax; bi = i; bj = i + d + bb - w;
                 for (int r = 0; r < 4; r++) bt[r] = T[r][bb];
-            }
-            for (int b = 0; b < B; b++) {
-                Hp[b] = H[b]; Fp[b] = F[b];
-                for (int r = 0; r < 4; r++) { Tp[r][b] = T[r][b]; TFp[r][b] = TF[r][b]; }
             }
         }
         out[k] = bi - bt[0] + 1; out[n + k] = bj - bt[1] + 1; out[2 * n + k] = bt[2]; out[3 * n + k] = bt[3];
@@ -501,9 +518,11 @@ def buckets(src, dl, cut, n, R, g0, g1, o, seed, chunk):
             xc, lc = src(a, a + chunk), dl[a:a + chunk]
             h = hashes(xc, lc, o.alph, o.k, seed + p)
             sel = (h <= dev(cut[p][a:a + chunk])[:, None]) & (h != MAXH)
-            if R > 1:  # the range of a k-mer is by the first pass's hash, so a k-mer is in one range in every pass
+            if R > 1:  # the range of a k-mer is by the first pass's hash, so a k-mer is in one range in every pass.
+                # By its low 32 bits: pass 0 keeps each piece's lowest hashes, so the top bits put most rows in the
+                # low ranges (89% in the lower half; task 0 got 1.6x the edges of task 1 in the trial's join)
                 h0 = h if p == 0 else hashes(xc, lc, o.alph, o.k, seed)
-                rg = (((h0 >> xp.uint64(32)) * xp.uint64(R)) >> xp.uint64(32)).astype(xp.int32)
+                rg = (((h0 & xp.uint64(0xFFFFFFFF)) * xp.uint64(R)) >> xp.uint64(32)).astype(xp.int32)
                 sel &= (rg >= g0) & (rg < g1)
             i, j = xp.nonzero(sel)
             hh = h[i, j]
@@ -580,28 +599,39 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
                 xs, ls = dev(take(host(inv))), dl[inv]
                 mi, ci = xp.searchsorted(inv, mem).astype(xp.int32), xp.searchsorted(inv, cen).astype(xp.int32)
             ok = xp.zeros(len(mem), bool)
+            t1 = now()
             sl, si, ol, oi, sc = (score if xp is np else fscore)(xs, ls, mi, ci, dg)  # one kernel on a GPU
+            t["kernels"] += now() - t1  # of score
             lm, lc = dl[mem], dl[cen]
             for nn, ii in ((sl, si), (ol, oi)):  # the best segment, or the whole overlap, passes
                 ok |= (nn >= o.cov * lm) & (nn >= o.cov * lc) & (ii >= o.id * nn) & (nn > 0)
             key = xp.minimum(mem, cen).astype(xp.int64) * n + xp.maximum(mem, cen)  # exact to n = 3e9
             if o.band:  # the rest with an ungapped segment of score >= gmin: banded gapped alignment
                 g = xp.flatnonzero(~ok & (sc >= o.gmin))
+                t1 = now()
+                t["score"] += t1 - t0
                 # but not the pairs accepted already (in an earlier range, or here on another diagonal), nor the
                 # edges banded already in an earlier range (the same edge through another k-mer): the result is
                 # unchanged. The edge's key is a 64-bit hash of (pair, diagonal). ponytail: ~10^10 keys collide a
                 # few hundred times (a few edges skipped, no pair wrongly accepted)
                 gk, gd = host(key[g]).astype(np.uint64), host(dg[g]).astype(np.int64)
                 ek = mix(gk ^ mix((gd + 99).astype(np.uint64)))
-                new = ~seen(acc + [np.unique(host(key[ok]))], host(key[g])) & ~seen(tried, ek)
+                new = ~seen(acc + [host(xp.unique(key[ok]))], host(key[g])) & ~seen(tried, ek)
                 add(tried, ek[new])
                 t["gapped skipped"] += int((~new).sum())
                 g = g[dev(new)]
+                t0 = now()
+                t["keys"] += t0 - t1
+                t1 = now()
                 ms, cs, idn, col = (banded if xp is np else fscore)(xs, ls, mi[g], ci[g], dg[g], o.band)
+                t["kernels"] += now() - t1
                 ok[g] = (ms >= o.cov * lm[g]) & (cs >= o.cov * lc[g]) & (idn >= o.id * col)
                 t["gapped pairs"] += len(g)
-            add(acc, host(key[ok]))
-            t["score"] += now() - t0
+            ku = host(xp.unique(key[ok]))  # on the device: the host's single-threaded sort was likely round 0's cost
+            t1 = now()
+            t["score"] += t1 - t0
+            add(acc, ku)
+            t["keys"] += now() - t1  # host: the skip lists, their merges and lookups
     return acc
 
 
@@ -674,11 +704,14 @@ def selftest():
         e = 5000
         m, c = dev(rng.integers(0, 600, e)), dev(rng.integers(0, 600, e))
         d = dev(np.where(rng.random(e) < 0.5, rng.integers(-3, 4, e), rng.integers(-99, 100, e)).astype(np.int32))
-        xd, ld = dev(x), dev(lens)
-        for want, got in ((score(x, ld, m, c, d), fscore(xd, ld, m, c, d)),
-                          (banded(x, ld, m, c, d, 8), fscore(xd, ld, m, c, d, 8))):
-            for a_, b_ in zip(want, got):
-                assert (host(a_) == host(b_)).all(), (host(a_) != host(b_)).sum()
+        for L in (100, 97):  # rows of any width: the kernels read 8-byte words across rows
+            xL, lL = np.ascontiguousarray(x[:, :L]), np.minimum(lens, L)
+            xd, ld = dev(xL), dev(lL)
+            for want, got in ((score(xL, ld, m, c, d), fscore(xd, ld, m, c, d)),
+                              (banded(xL, ld, m, c, d, 8), fscore(xd, ld, m, c, d, 8)),
+                              (banded(xL, ld, m, c, d, 16), fscore(xd, ld, m, c, d, 16))):
+                for a_, b_ in zip(want, got):
+                    assert (host(a_) == host(b_)).all(), (host(a_) != host(b_)).sum()
     # families of 6, 25% substituted, some with a 2-residue insertion: the same clusters at any number of hash ranges
     rng = np.random.default_rng(1)
     fam = []
