@@ -971,6 +971,101 @@ peak 22 GB a task, 2.4 GB for the cover.
 - **BLOSUM62 in shared memory.**
 - **On the CPU (cc), 1.5× faster ungapped and 1.2× faster banded.** On the GPU the memory requests are the larger cost, so the gain should be larger. The `kernels` timer will show it.
 
+### Host work: numpy's slow `np.unique`, and Rust (`gpuhost/`, 2026-12-09)
+
+**numpy 2.3+ (the image has 2.5.4) makes `np.unique` hash its input.**
+- On 10⁷+ random 64-bit keys that is ~17× slower than a sort: 8.9 s against 0.5 s for 2 × 10⁷.
+- `np.union1d` calls it too.
+- gpuclust used both on the host for:
+  - the skip lists (every merge);
+  - the union of accepted pairs;
+  - each round's centres.
+
+**One trial shard's round-0 key work, simulated** (26 ranges; per range ~3 M accepted edges and 6.3 M banded
+candidates; Mac, 12 cores):
+
+| host key work | s |
+| --- | ---: |
+| as it was (`np.unique`, `union1d`, one thread) | 297 |
+| sort-based numpy, lookups on 8 threads | 31 |
+| Rust (rayon) | 17 |
+
+So ~300 s of the trial's 509 s round-0 score was probably this. numpy releases the GIL in `searchsorted` and
+`take`, so threads alone give 3× on the lookups and 7× on gathering rows.
+
+**What was built:**
+- **`gpuhost/`, a Rust cdylib (rayon) called through ctypes:**
+  - `uniq`: a parallel sort, then dropping repeats;
+  - `merge`: the union of two sorted arrays;
+  - `seen`: parallel binary searches.
+- **The prep straight from MMseqs2 databases:**
+  - **Index:** `index_count` and `index_read` parse the `.index` in parallel.
+  - **Data:** `fill` decodes every entry in parallel into the `x.npy` memory map. It handles plain and `--compressed 1` databases: each entry is a u32 size, then either a zstd frame and a 0 byte, or the residues and 0xff.
+  - **Split files:** it reads databases split into `name.0, name.1, …`, whose offsets run on across the files (checked on a 12-file `align` output).
+  - **Effect:** the `fasta@` stage (`convert2fasta`) and the Python FASTA parse are gone. `gpuprep` takes the database and its keys directly.
+- **gpuclust uses `gpuhost` when it's built** (`/opt/mgx/gpuhost/…` in the image; `GPUHOST=` turns it off).
+  - Without it, numpy does the same work: a sort-based unique, two-run merges by stable sort (timsort, linear), lookups and gathers on threads, and `convert2fasta` for the prep.
+  - The self-test checks that the two paths agree with `np.unique`, `np.union1d`, `np.isin` and fancy indexing. It also checks the database prep (plain, compressed and split into two files) against the FASTA's rows.
+- **Uploading sequences to the device in pieces of 4 M rows,** so round 1 (a subset of rows) never copies them all on the host first.
+
+**Ceilings, ponytail:**
+- `np.lexsort` in the cover and in `write` stays single-threaded (minutes at full scale).
+- The cover's loop stays numpy.
+
+### Third GPU trial at 1/64: split jobs, timers, nvidia-smi (e607da4, before the `np.unique` fix; 2026-12-09)
+
+`OUT=g0.015625q`, A100 80GB PCIe, the same settings as the second trial. Results are in
+`data/review/pieces30_results3/new/`.
+- **The six-job chain ran as designed:** chop → shard → shardgpu → final → finalgpu → finalpost.
+- **Clusters:** 22,523,880 (22,527,224 and 22,528,494 before).
+
+**Where gpuclust's time went, per shard** (wall s, the four shards):
+
+| | round 0 | round 1 |
+| --- | ---: | ---: |
+| edges stage | 477–498 | 54 |
+| k-mers + edges (GPU sorts) | 20 | 10.5 |
+| `kernels` (ungapped + banded) | 9.7 | 3.6 |
+| `score` (kernels and other device work) | 10.8 | 4.1 |
+| **`keys` (host skip lists, `np.unique`)** | **421–444** | **31–32** |
+| cover | 38–43 | 2.5–2.8 |
+
+- **Round 0 is 89% host key work.** The kernels score 3.1 × 10⁹ edges in 9.7 s, about 320 M edges/s with the banded step included. That is ~15× the rate the second trial seemed to show, because that figure had the host work in it.
+- **The fix is built:** sort-based numpy and `gpuhost` (above). In the simulation the shard's key work dropped from 297 s to 17–31 s.
+- **The join's tasks are balanced:** 3.507 × 10⁹ and 3.508 × 10⁹ edges in round 0 (4.31 against 2.70 before the hash-range fix). Its key work was 203–253 s (round 0) and 116–142 s (round 1).
+- **GPU utilisation:** 1–4% averaged over a shard GPU job, 7–10% for the join's GPUs. The GPU sat idle while the host did the keys.
+- **GPU memory reached 37–40 GB in the shard jobs and 42–47 GB in the join** (nvidia-smi, which counts CuPy's pool).
+  - The sequences are only 1.3 and 2.7 GB of that. The rest is one hash range's working set: the edges, their deduplication sorts and the score outputs. That is ~750–900 B per range row at `--range-rows 5e7`.
+  - The pool steps up over the first ranges and then stays level.
+  - **The working set is the same at full scale,** because every range has ~5 × 10⁷ rows. So it doesn't fit beside a full shard's 41 GB of sequences on an 80 GB card. The fixed 16 GB margin would have put the sequences on the device and run short.
+  - **Fixed:** the margin is now ~1 KB per range row, at least 16 GB (`on_device`; 51 GB at `--range-rows 5e7`).
+  - **What that decides:**
+
+    | input | A100 80GB | H200 |
+    | --- | --- | --- |
+    | 1/64 shard | on the device | on the device |
+    | full shard (41 GB) | staged a range at a time (~45 GB a range) | on the device |
+    | full join (170 GB) | staged | staged |
+
+    The self-test checks these cases.
+- **The split jobs:**
+  - shardgpu held its GPU for 10 min a shard;
+  - the shard CPU job took 7–10 min;
+  - the final CPU stages took 3 + 2 min;
+  - chop took 4.0 h, still the longest job by far (2,373 CPU-s: it waits on reading the release).
+
+**Projected after the `np.unique`/`gpuhost` fix** (from the timers, with the key work at the simulated 17–31 s):
+- **1/64:**
+  - shard gpuclust ~100 s, against 600–620 s;
+  - the join's edges and covers ~2–3 min, against 9.5 min.
+- **Full scale on A100s, ×32 a shard and ×63 the join** (up to 1.6× more edges per piece from repeats across ranges):
+  - shardgpu ~1–1.5 h a shard;
+  - finalgpu ~2–3 h on 4 GPUs.
+- **The GPU part is then no longer the long pole:**
+  - chop (4 h at 1/64, more at full scale);
+  - Linclust 50% (250–420 s with 16 cores at 1/64; ~0.5–1 h on 64 cores at full scale);
+  - the final job's CPU stages (concat, compose: ~3–4 h at full scale).
+
 ## Steps on the HPC
 
 Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs at `<base>/weefams_runs/weefams/`.

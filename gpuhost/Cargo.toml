@@ -1,0 +1,18 @@
+[package]
+name = "gpuhost"
+version = "0.1.0"
+edition = "2021"
+description = "Host-side helpers for explore/gpuclust.py: sorted key sets (unique, merge, membership) and MMseqs2 sequence DBs to a residue matrix"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+memmap2 = "0.9"
+rayon = "1"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

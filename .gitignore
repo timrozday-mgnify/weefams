@@ -5,6 +5,7 @@ phase1/score/target/
 fastmove/target/
 segjoin/target/
 shardfa/target/
+gpuhost/target/
 .nextflow/
 .nextflow.log*
 work/

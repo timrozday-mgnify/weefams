@@ -24,7 +24,8 @@ The settings measured against MMseqs2 (pfam sample, docs/weefams-pieces-hpc.md):
 
   python explore/gpuclust.py IN.faa[.gz] OUT.tsv [options]     (no arguments: the self-test)
 Or in parts, across jobs (the same clusters), for inputs too large for one GPU job:
-  gpuclust.py --part prep IN.faa DIR [--keys K]       DIR/x.npy (n x L residues), lens.npy, ids.npy
+  gpuclust.py --part prep IN DIR [--keys K]           DIR/x.npy (n x L residues), lens.npy, ids.npy; IN a FASTA or an
+                                                      MMseqs2 sequence DB (its keys as ids)
   for each round r (as --rounds), with the same options:
     gpuclust.py --part edges DIR --round r --task t --tasks T [options]   (t = 0..T-1, any GPUs): DIR/acc{r}_{t}.npy
     gpuclust.py --part cover DIR [OUT.tsv on the last round] --round r --tasks T [options]: DIR/centre{r}.npy
@@ -34,9 +35,13 @@ OUT.tsv: representative, member, a cluster's rows together and its representativ
 Stage times are wall seconds. Results: docs/weefams-pieces-hpc.md, "A clusterer of our own for the GPU".
 """
 import argparse
+import ctypes
 import gzip
+import os
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 
@@ -62,6 +67,61 @@ def host(a):
 
 
 dev = xp.asarray
+
+# Host work: the Rust library gpuhost/ (parallel) if it is built, else numpy, sort-based (numpy 2.3+'s np.unique hashes:
+# ~17x slower than a sort on 10^7+ random 64-bit keys), with threads where numpy releases the GIL. Same results.
+THREADS = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+NPOOL = min(16, THREADS)
+POOL = ThreadPoolExecutor(NPOOL)
+_lib = []
+
+
+def lib():
+    """The gpuhost library (ctypes), or None."""
+    if not _lib:
+        rel = Path(__file__).resolve().parent.parent / "gpuhost" / "target" / "release"
+        found = [p for p in (os.environ.get("GPUHOST"), rel / "libgpuhost.so", rel / "libgpuhost.dylib") if p and Path(p).exists()]
+        h = ctypes.CDLL(str(found[0])) if found and os.environ.get("GPUHOST") != "" else None  # GPUHOST="": numpy
+        if h:
+            for f in ("uniq", "merge"):
+                getattr(h, f).restype = ctypes.c_size_t
+            for f in ("index_count", "index_read", "fill"):
+                getattr(h, f).restype = ctypes.c_int64
+        _lib.append(h)
+    return _lib[0]
+
+
+def _p(a):
+    return ctypes.c_void_p(a.ctypes.data)
+
+
+def uniq(a, rust=None):
+    """np.unique of a 1-d integer array (64-bit keys sort as unsigned: keep them non-negative), on the host."""
+    a = np.asarray(a)
+    if (lib() if rust is None else rust) and a.dtype.itemsize == 8 and len(a):
+        u = np.array(a).view(np.uint64)  # a copy, sorted in place
+        return u[:lib().uniq(_p(u), ctypes.c_size_t(len(u)))].view(a.dtype)
+    a = np.sort(a)
+    return a[np.concatenate([[True], a[1:] != a[:-1]])] if len(a) else a
+
+
+def union(a, b, rust=None):
+    """The union of two sorted, unique arrays (as np.union1d)."""
+    if (lib() if rust is None else rust) and a.dtype == b.dtype and a.dtype.itemsize == 8:
+        o = np.empty(len(a) + len(b), a.dtype)
+        return o[:lib().merge(_p(np.ascontiguousarray(a)), ctypes.c_size_t(len(a)), _p(np.ascontiguousarray(b)),
+                              ctypes.c_size_t(len(b)), _p(o))]
+    m = np.concatenate([a, b])
+    m.sort(kind="stable")  # timsort: two sorted runs merge in linear time
+    return m[np.concatenate([[True], m[1:] != m[:-1]])] if len(m) else m
+
+
+def take(x, idx):
+    """x[idx] (rows of a host array or memory-mapped .npy) by threads."""
+    out = np.empty((len(idx), *x.shape[1:]), x.dtype)
+    cut = np.linspace(0, len(idx), 4 * NPOOL + 1, dtype=np.int64)
+    list(POOL.map(lambda k: np.take(x, idx[cut[k]:cut[k + 1]], axis=0, out=out[cut[k]:cut[k + 1]]), range(len(cut) - 1)))
+    return out
 
 
 AA = "ARNDCQEGHILKMFPSTWYVX"
@@ -151,6 +211,34 @@ def read(path, names=True, out=None, block=1 << 28):
         x[a:a + len(xb)] = xb
         a += len(xb)
     return (nm if names else None), x, lens
+
+
+def read_db(db, out=None, rust=None):
+    """An MMseqs2 sequence DB -> (keys, x, lens) in its index's order, as read() of its FASTA: by gpuhost straight from
+    the DB's files (in parallel), or without it through mmseqs convert2fasta."""
+    from numpy.lib.format import open_memmap
+    h = lib() if rust is None or rust else None
+    if not h:
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=Path(out).parent if out else None) as t:
+            subprocess.run(["mmseqs", "convert2fasta", db, f"{t}/in.faa", "-v", "1"], check=True)
+            _, x, lens = read(f"{t}/in.faa", names=False, out=out)
+        return ids_of(argparse.Namespace(keys=f"{db}.index"), None, len(lens)), x, lens
+    idx = f"{db}.index".encode()
+    n = h.index_count(idx)
+    keys, offs, ln = np.empty(n, np.int64), np.empty(n, np.uint64), np.empty(n, np.uint64)
+    assert n >= 0 and h.index_read(idx, _p(keys), _p(offs), _p(ln), ctypes.c_size_t(n)) == 0, f"{db}.index: unreadable"
+    w = max(int(ln.max()) - 2, 1) if n else 1  # an entry: the residues, a newline and a 0
+    x = open_memmap(out, "w+", np.uint8, (n, w)) if out else np.empty((n, w), np.uint8)
+    files = [db] if Path(db).exists() else sorted(map(str, Path(db).parent.glob(Path(db).name + ".[0-9]*")),
+                                                  key=lambda f: int(f.rsplit(".", 1)[1]))
+    comp = int.from_bytes(Path(f"{db}.dbtype").read_bytes()[:4], "little") >> 31  # MMseqs2's compressed bit
+    lens = np.empty(n, np.int32)
+    r = h.fill((ctypes.c_char_p * len(files))(*[f.encode() for f in files]), ctypes.c_size_t(len(files)), ctypes.c_int(comp),
+               _p(offs), _p(ln), ctypes.c_size_t(n), ctypes.c_size_t(w), _p(LUT), ctypes.c_uint8(AA.index("X")), _p(x), _p(lens))
+    assert r == 0, f"{db}: entry {r - 1} can't be read, or is longer than {w}"
+    return keys, x, lens
 
 
 def hashes(xc, lc, alph, k, seed):
@@ -328,22 +416,30 @@ def cover(n, u, v, rank):
     return centre
 
 
-def seen(chunks, keys):
-    """Which keys are in any of the sorted chunks."""
+def seen(chunks, keys, rust=None):
+    """Which keys are in any of the sorted chunks (each 64-bit, keys of the same dtype)."""
+    chunks = [c for c in chunks if len(c)]
+    if (lib() if rust is None else rust) and len(keys):
+        hit, k = np.zeros(len(keys), np.uint8), np.ascontiguousarray(keys)
+        for c in chunks:
+            lib().seen(_p(c), ctypes.c_size_t(len(c)), _p(k), ctypes.c_size_t(len(k)), _p(hit))
+        return hit.view(bool)
+
+    def one(c):
+        i = np.minimum(np.searchsorted(c, keys), len(c) - 1)
+        return c[i] == keys
     hit = np.zeros(len(keys), bool)
-    for c in chunks:
-        if len(c):
-            i = np.minimum(np.searchsorted(c, keys), len(c) - 1)
-            hit |= c[i] == keys
+    for h in POOL.map(one, chunks):
+        hit |= h
     return hit
 
 
 def add(chunks, keys):
     """Add keys to the sorted, unique chunks; merging while the newest is the larger keeps about log2(additions)."""
-    chunks.append(np.unique(keys))
+    chunks.append(uniq(keys))
     while len(chunks) > 1 and len(chunks[-1]) >= len(chunks[-2]):
         b = chunks.pop()
-        chunks[-1] = np.union1d(chunks[-1], b)
+        chunks[-1] = union(chunks[-1], b)
 
 
 # score() and banded() as one thread per edge: CUDA (NVRTC) on the GPU, and the same source through cc for the
@@ -502,7 +598,7 @@ def run(x, lens, o, tasks=1):
     splits the hash ranges as --part edges does across jobs (the same clusters)."""
     t, centre = defaultdict(float), None
     for r in range(o.rounds):
-        sub = None if r == 0 else np.unique(centre)
+        sub = None if r == 0 else uniq(centre)
         acc = [a for k in range(tasks) for a in pairs(x, lens, sub, o, r * o.passes, t, k, tasks)]
         c = cover1(lens if sub is None else lens[sub], acc, t)
         centre = c if sub is None else sub[c][np.searchsorted(sub, centre)]
@@ -543,6 +639,13 @@ def mix(k):
     return k ^ (k >> np.uint64(31))
 
 
+def on_device(n, L, free, range_rows):
+    """Do n sequences of width L fit on a device with free bytes, beside a hash range's working set (its k-mers,
+    edges, their sorts and the scoring outputs)? The third 1/64 trial's ranges took 37-47 GB at --range-rows 5e7 (CuPy's
+    pool): ~1 KB a range row, at least 16 GB."""
+    return n * L < free - max(16 << 30, int(range_rows) * 1024)
+
+
 def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
     """The accepted pairs (min * n + max of the round's indices, int64) of this task's share of the hash ranges, as
     sorted host chunks. sub: the round's pieces (rows of x), None for all. x may be a memory-mapped .npy.
@@ -550,19 +653,19 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
     range then goes to the device for its edges and scoring."""
     ln = lens if sub is None else lens[sub]
     n = len(ln)
-    rows = (lambda a, b: x[a:b]) if sub is None else (lambda a, b: x[sub[a:b]])
-    take = (lambda i: x[i]) if sub is None else (lambda i: x[sub[i]])
+    rows = (lambda a, b: x[a:b]) if sub is None else (lambda a, b: take(x, sub[a:b]))
     R = max(tasks, int(-(-n * o.m * o.passes // o.range_rows)))  # hash ranges, at least one a task
     t["ranges"] = max(t["ranges"], R)
     dl = dev(ln)
-    # the round's sequences on the device if they fit, with room to spare for a range's k-mers, edges and scoring;
-    # otherwise each range's pieces are staged to the device (one gather a piece a range). numpy: all on the host.
-    # ponytail: a fixed 16 GB margin, measured to need ~5 GB at --range-rows 5e7
+    # the round's sequences on the device if they fit beside a range's working set; otherwise each range's pieces are
+    # staged to the device (one gather a piece a range). numpy: all on the host.
     X = None
     if xp is np:
         X = rows(0, n)
-    elif not STAGE and n * x.shape[1] < xp.cuda.Device().mem_info[0] - (16 << 30):
-        X = dev(rows(0, n))
+    elif not STAGE and on_device(n, x.shape[1], xp.cuda.Device().mem_info[0], o.range_rows):
+        X = xp.empty((n, x.shape[1]), x.dtype)
+        for a in range(0, n, 1 << 22):  # in pieces: no host copy of them all
+            X[a:a + (1 << 22)] = dev(rows(a, a + (1 << 22)))
     t["sequences on device"] = max(t["sequences on device"], int(X is not None and xp is not np))
     src = (lambda a, b: X[a:b]) if X is not None else (lambda a, b: dev(rows(a, b)))
     t0 = now()
@@ -596,7 +699,8 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
                 xs, ls, mi, ci = X, dl, mem, cen
             else:  # this range's pieces to the device, the edges renumbered into them
                 inv = xp.unique(xp.concatenate([mem, cen]))
-                xs, ls = dev(take(host(inv))), dl[inv]
+                hi = host(inv)
+                xs, ls = dev(take(x, hi if sub is None else sub[hi])), dl[inv]
                 mi, ci = xp.searchsorted(inv, mem).astype(xp.int32), xp.searchsorted(inv, cen).astype(xp.int32)
             ok = xp.zeros(len(mem), bool)
             t1 = now()
@@ -639,7 +743,7 @@ def cover1(ln, acc, t):
     """The greedy cover of the round's accepted pairs: each piece's centre (round indices)."""
     t0 = now()
     n = len(ln)
-    pair = np.unique(np.concatenate(acc)) if len(acc) else np.zeros(0, np.int64)
+    pair = uniq(np.concatenate(acc)) if len(acc) else np.zeros(0, np.int64)
     u, v = pair // n, pair % n
     t["kept"] += len(pair)
     deg = np.bincount(u, minlength=n) + np.bincount(v, minlength=n)
@@ -760,7 +864,39 @@ def selftest():
         add(ch, np.array([k, k + 100]))
     assert len(ch) == 1 and ch[0].tolist() == [*range(1, 9), *range(101, 109)], ch
     assert len(np.unique(one)) <= 200, len(np.unique(one))  # 150 families
-    print(f"selftest ok ({'GPU' if xp is not np else 'numpy'})")
+    # sequences on the device beside a range: a 1/64 shard on an A100 80GB, not a full shard (41 GB); on an H200, both
+    a100, h200 = 79 << 30, 139 << 30
+    assert on_device(13e6, 100, a100, 5e7) and not on_device(4.1e8, 100, a100, 5e7) and on_device(4.1e8, 100, h200, 5e7)
+    assert not on_device(1.7e9, 100, h200, 5e7)  # the full join stages its sequences
+    # host helpers: gpuhost (Rust) and numpy give the same, and as np.unique / np.union1d / fancy indexing
+    r = np.random.default_rng(3)
+    for k in (r.integers(0, 2**62, 100_000), r.integers(0, 50, 1000), np.zeros(0, np.int64),
+              r.integers(0, 2**63, 5000).astype(np.uint64) * np.uint64(2)):
+        assert all((uniq(k, v) == np.unique(k)).all() and uniq(k, v).dtype == k.dtype for v in (False, *[True][:bool(lib())]))
+    a, b = uniq(r.integers(0, 1000, 300)), uniq(r.integers(0, 1000, 500))
+    q = r.integers(0, 1100, 2000)
+    for v in (False, *[True][:bool(lib())]):
+        assert (union(a, b, v) == np.union1d(a, b)).all() and (union(a, b[:0], v) == a).all()
+        assert (seen([a, b], q, v) == (np.isin(q, a) | np.isin(q, b))).all()
+    assert (take(x, np.arange(len(x))[::-3]) == x[::-3]).all()
+    # the prep from an MMseqs2 DB (plain, compressed, in two data files): the FASTA's rows, by gpuhost and through
+    # convert2fasta
+    import shutil
+    if shutil.which("mmseqs"):
+        for comp in (0, 1):
+            db = str(d / f"db{comp}")
+            subprocess.run(["mmseqs", "createdb", d / "in.faa", db, "--compressed", str(comp), "--shuffle", "0", "-v", "1"],
+                           check=True)
+            if comp:  # the data in two files, the offsets running on across them (as MMseqs2 writes them)
+                cut = int(Path(f"{db}.index").read_text().splitlines()[len(fam) // 2].split("\t")[1])
+                data = Path(db).read_bytes()
+                Path(f"{db}.0").write_bytes(data[:cut]), Path(f"{db}.1").write_bytes(data[cut:]), Path(db).unlink()
+            for v in (False, *[True][:bool(lib())]):
+                ids, xd_, ld_ = read_db(db, rust=v)
+                assert (ids == np.arange(len(fam))).all() and (xd_ == x).all() and (ld_ == lens).all(), (comp, v)
+        run_("--part", "prep", d / "db1", d / "wdb")
+        assert (np.load(d / "wdb" / "x.npy") == x).all() and (np.load(d / "wdb" / "ids.npy") == np.arange(len(fam))).all()
+    print(f"selftest ok ({'GPU' if xp is not np else 'numpy'}; host: {'gpuhost' if lib() else 'numpy'})")
 
 
 def ids_of(a, names, n):
@@ -792,7 +928,7 @@ def report(what, n, t, centre=None):
         if k in t:
             head.append(f"{int(t.pop(k)):,} {unit}")
     if centre is not None:
-        head.append(f"{len(np.unique(centre)):,} clusters")
+        head.append(f"{len(uniq(centre)):,} clusters")
     if "ranges" in t:
         head.append(f"{int(t.pop('ranges'))} hash ranges")
     head.append(f"host peak {peak:.1f} GB")
@@ -807,24 +943,29 @@ def main():
         return selftest()
     t = defaultdict(float)
     t0 = now()
-    if a.part == "prep":  # IN.faa DIR
+    if a.part == "prep":  # IN (FASTA, or an MMseqs2 sequence DB) DIR
         d = Path(a.out)
         d.mkdir(parents=True, exist_ok=True)
-        names, x, lens = read(a.inp, names=not a.keys, out=d / "x.npy")
-        x.flush()
+        if Path(f"{a.inp}.dbtype").exists():
+            ids, x, lens = read_db(a.inp, out=d / "x.npy")
+        else:
+            names, x, lens = read(a.inp, names=not a.keys, out=d / "x.npy")
+            ids = ids_of(a, names, len(lens))
+        if isinstance(x, np.memmap):
+            x.flush()
         np.save(d / "lens.npy", lens)
-        np.save(d / "ids.npy", ids_of(a, names, len(lens)))
+        np.save(d / "ids.npy", ids)
         t["read"] = now() - t0
         return report("prep", len(lens), t)
     if a.part:  # edges: DIR; cover: DIR [OUT.tsv]
         d = Path(a.inp)
         lens = np.load(d / "lens.npy")
         prev = np.load(d / f"centre{a.round - 1}.npy") if a.round else None
-        sub = None if prev is None else np.unique(prev)
+        sub = None if prev is None else uniq(prev)
         n = len(lens) if sub is None else len(sub)
         if a.part == "edges":
             acc = pairs(np.load(d / "x.npy", mmap_mode="r"), lens, sub, a, a.round * a.passes, t, a.task, a.tasks)
-            np.save(d / f"acc{a.round}_{a.task}.npy", np.unique(np.concatenate(acc)) if acc else np.zeros(0, np.int64))
+            np.save(d / f"acc{a.round}_{a.task}.npy", uniq(np.concatenate(acc)) if acc else np.zeros(0, np.int64))
             return report(f"edges round {a.round} task {a.task}/{a.tasks}", n, t)
         c = cover1(lens if sub is None else lens[sub], [np.load(d / f"acc{a.round}_{k}.npy") for k in range(a.tasks)], t)
         centre = c if sub is None else sub[c][np.searchsorted(sub, prev)]

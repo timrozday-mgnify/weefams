@@ -11,3 +11,6 @@
 !shardfa/Cargo.toml
 !shardfa/Cargo.lock
 !shardfa/src/
+!gpuhost/Cargo.toml
+!gpuhost/Cargo.lock
+!gpuhost/src/

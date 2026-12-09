@@ -300,12 +300,10 @@ class Ladder:
         return w / "prof"
 
     def gpuclust(self, where, db, out):
-        """out: a clustering DB of db at 30% by gpuclust, through FASTA (convert2fasta keeps the index's order), in
-        gpuclust's parts: the hash ranges split over every GPU the job has (CUDA_VISIBLE_DEVICES), one task each."""
+        """out: a clustering DB of db at 30% by gpuclust, in gpuclust's parts (its prep reads the DB itself): the hash
+        ranges split over every GPU the job has (CUDA_VISIBLE_DEVICES), one task each."""
         py, w = [sys.executable, GPUCLUST], f"{out}.g"
-        self.stage(f"fasta@{where}", ["mmseqs", "convert2fasta", db, f"{out}.faa"])
-        self.stage(f"gpuprep@{where}", [*py, "--part", "prep", f"{out}.faa", w, "--keys", f"{db}.index"])
-        Path(f"{out}.faa").unlink(missing_ok=True)
+        self.stage(f"gpuprep@{where}", [*py, "--part", "prep", db, w])
         a = self.a
         if a.phase == "pre":  # the CPU job ends here; the GPU job does the edges and covers
             raise Pause

@@ -1,4 +1,4 @@
-# Segment-tree pipeline image: segjoin (Rust cdylib), kfpfam's filter and shardfa (Rust binaries), Python stages.
+# Segment-tree pipeline image: segjoin and gpuhost (Rust cdylibs), kfpfam's filter and shardfa (Rust binaries), Python stages.
 # Build from the repository root, with kfpfam's filter crate as a named context:
 #   docker buildx build -f container/Dockerfile --build-context kfpfam=$HOME/Documents/kfpfam/filter \
 #       --platform linux/amd64 -t weefams:0.16 --load .
@@ -11,6 +11,10 @@ FROM rust:1.91-slim-bookworm AS rust
 WORKDIR /src/segjoin
 COPY segjoin/Cargo.toml segjoin/Cargo.lock ./
 COPY segjoin/src ./src
+RUN cargo build --release --locked
+WORKDIR /src/gpuhost
+COPY gpuhost/Cargo.toml gpuhost/Cargo.lock ./
+COPY gpuhost/src ./src
 RUN cargo build --release --locked
 WORKDIR /src/shardfa
 COPY shardfa/Cargo.toml shardfa/Cargo.lock ./
@@ -34,6 +38,7 @@ COPY phase4/*.py /opt/mgx/phase4/
 COPY explore/propose*.py explore/gpuclust.py /opt/mgx/explore/
 COPY segjoin/segjoin.py /opt/mgx/segjoin/
 COPY --from=rust /src/segjoin/target/release/libsegjoin.so /opt/mgx/segjoin/target/release/
+COPY --from=rust /src/gpuhost/target/release/libgpuhost.so /opt/mgx/gpuhost/target/release/
 COPY --from=rust /src/kfpfam/target/release/filter /usr/local/bin/kfpfam-filter
 COPY --from=rust /src/shardfa/target/release/shardfa /usr/local/bin/shardfa
 # MMseqs2 for the piece clustering (phase4/pieces.py): the release's static build with 64-bit sequence ids, since the
