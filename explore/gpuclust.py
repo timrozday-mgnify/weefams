@@ -646,6 +646,12 @@ def on_device(n, L, free, range_rows):
     return n * L < free - max(16 << 30, int(range_rows) * 1024)
 
 
+def int32_ok(n):
+    """Piece indices are int32 (buckets' P, the low 31 bits of edges' sort key): a round holds at most 2**31 - 1."""
+    if n >= 2**31:
+        raise SystemExit(f"{n:,} pieces: over gpuclust's int32 piece indices (2,147,483,647); they need int64")
+
+
 def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
     """The accepted pairs (min * n + max of the round's indices, int64) of this task's share of the hash ranges, as
     sorted host chunks. sub: the round's pieces (rows of x), None for all. x may be a memory-mapped .npy.
@@ -653,6 +659,7 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
     range then goes to the device for its edges and scoring."""
     ln = lens if sub is None else lens[sub]
     n = len(ln)
+    int32_ok(n)
     rows = (lambda a, b: x[a:b]) if sub is None else (lambda a, b: take(x, sub[a:b]))
     R = max(tasks, int(-(-n * o.m * o.passes // o.range_rows)))  # hash ranges, at least one a task
     t["ranges"] = max(t["ranges"], R)
@@ -951,6 +958,7 @@ def main():
         else:
             names, x, lens = read(a.inp, names=not a.keys, out=d / "x.npy")
             ids = ids_of(a, names, len(lens))
+        int32_ok(len(lens))  # here, on the CPU, not after the GPU queue
         if isinstance(x, np.memmap):
             x.flush()
         np.save(d / "lens.npy", lens)
