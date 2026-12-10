@@ -265,7 +265,7 @@ class Ladder:
                 peak, last = max(peak, du(self.d)), time.time()
             time.sleep(0.2)
         if bad:
-            raise SystemExit(f"stage {name} failed: see {self.d / 'stages.log'}")
+            raise SystemExit(f"stage {name} failed: see {self.log.name}")
         end = du(self.d)
         row = [name, time.time() - t, cpu, rss, max(peak, end), end]
         with open(self.st, "a") as f:
@@ -377,7 +377,10 @@ class Ladder:
             s.mkdir(exist_ok=True)
             if offs[k + 1] == offs[k]:  # no pieces in this shard (a small fraction)
                 continue
-            if fa:
+            if f"createdb@s{k}" not in self.done:
+                if not fa:
+                    raise SystemExit(f"shard {k}: no FASTA in {d / 'fasta'} and no createdb@s{k}: rerun chop "
+                                     f"(delete chop@all from {d / 'stages.tsv'})")
                 self.stage(f"createdb@s{k}", [*mm, "createdb", *fa, s / "in0", "--id-offset", offs[k],
                                               "--shuffle", 0, "--compressed", 1])
                 got = sum(1 for _ in open(s / "in0.index"))
