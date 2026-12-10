@@ -1066,6 +1066,31 @@ So ~300 s of the trial's 509 s round-0 score was probably this. numpy releases t
   - Linclust 50% (250–420 s with 16 cores at 1/64; ~0.5–1 h on 64 cores at full scale);
   - the final job's CPU stages (concat, compose: ~3–4 h at full scale).
 
+### Fourth GPU trial at 1/64: gpuhost, Rust database prep, memory margin (76b9714, 2026-12-10)
+
+`OUT=g0.015625r`, A100 80GB PCIe, the same settings as the third trial. Results are in
+`data/review/pieces30_results4/`. The GPU jobs first waited on `MaxGRESPerAccount`: the account `rdf` had all 16 of
+`gpu_queues`' per-account GPUs in use.
+
+- **Clusters as before:** 22,518,063 (22,523,880 in the third trial). The largest cluster varies between runs (72,178;
+  104,829 and 84,349 before), as Linclust's do.
+- **Host key work fixed:** `keys` 444 → 21 s (shard round 0), 203–253 → 21 s (join round 0). The kernels are
+  unchanged (9.7 s for 3.1 × 10⁹ edges).
+- **gpuclust per shard 638 → 111 s** (the fasta stage gone, prep 9 → 5 s, edges round 0 498 → 57 s):
+
+  | stage | third | fourth |
+  | --- | --- | --- |
+  | fasta + gpuprep | 27 s | 5 s |
+  | gpuedges0 | 498 s | 57 s |
+  | gpucover0 | 44 s | 19 s |
+  | gpuedges1 + gpucover1 | 70 s | 28 s |
+  | join: prep … gpucover1 | 611 s | 152 s |
+
+- **Round 0's 57 s now:** k-mers and edges 21 s, scoring 11 s (kernels 10), keys 21 s. No one part dominates.
+- **GPU use is still low:** mean utilisation 10–30% a shard (15 s samples: a job is 2 min), 38% the join, memory
+  37–42 GB. At this size the job's fixed costs (start-up, reading, writing) are much of the job.
+- **The shard job is now Linclust and consensus (~7–8 min on 16 cores), then 2 min on the GPU.**
+
 ## Steps on the HPC
 
 Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs at `<base>/weefams_runs/weefams/`.
