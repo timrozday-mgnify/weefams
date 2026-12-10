@@ -21,7 +21,7 @@
 #   RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv bash run.sh
 # RELEASE: the MGnify Proteins release directory (mgy_protein_sequences.parquet); CLUSTERS: the 30% table of the
 # MGnify90 representatives (representative, member), whose members are the proteins used.
-# Settings: FRAC=1 (a hash fraction, for a trial), SHARDS=8, RUNG30=cluster, GRES=gpu:1, GRES_FINAL=$GRES, PARALLEL=2 (shard tasks at once: each holds about
+# Settings: MEM_CHOP=256G (the full run's 1.66e9 representatives: 128G ran out), FRAC=1 (a hash fraction, for a trial), SHARDS=8, RUNG30=cluster, GRES=gpu:1, GRES_FINAL=$GRES, PARALLEL=2 (shard tasks at once: each holds about
 # 1/SHARDS of the disk), OUT=out; the shard and final jobs' CPUS_SHARD=64 MEM_SHARD=256G TIME_SHARD=4-00:00:00
 # CPUS_FINAL=64 MEM_FINAL=512G TIME_FINAL=3-00:00:00 (full-scale sizes: a trial needs far less, and a GPU node may
 # have fewer cores or less memory). Resubmitting resumes each job after its last finished stage.
@@ -45,7 +45,7 @@ if [[ -z ${PART:-} ]]; then  # not one of the three jobs (even inside an allocat
             echo "a job wasn't submitted: ${jobs[*]-none} cancelled" >&2; exit 1; }
         echo "$j"
     }
-    c=$(sub --export=ALL,PART=chop --cpus-per-task=32 --mem=128G --time=1-00:00:00); jobs+=("$c")
+    c=$(sub --export=ALL,PART=chop --cpus-per-task=32 --mem="${MEM_CHOP:-256G}" --time=1-00:00:00); jobs+=("$c")
     s=$(sub --export=ALL,PART=shard --dependency=afterok:$c --array=0-$((SHARDS - 1))%${PARALLEL:-2} "$cs" "${shard[@]}"); jobs+=("$s")
     if [[ $RUNG30 == gpuclust ]]; then
         sg=$(sub --export=ALL,PART=shardgpu --dependency=aftercorr:$s --array=0-$((SHARDS - 1))%${PARALLEL:-2} \

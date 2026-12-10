@@ -80,29 +80,42 @@ def connect(d, threads, mem_gb):
 
 
 def chop(a):
+    """The pieces as a FASTA file a shard, and shards.json: each shard's first key. Two passes: the proteins used, to
+    Parquet by shard (one read of the release), then each shard's pieces. DuckDB's PARTITION_BY to CSV held all of its
+    output in memory (~1 GB a million proteins: the full release ran out at 128G); to Parquet, and unpartitioned, it
+    streams."""
     con = connect(a.dir, a.threads, a.mem_gb)
+    con.execute("SET preserve_insertion_order = false")  # the order is free; DuckDB can then stream and spill
+    d = Path(a.dir)
     cut = "" if a.frac >= 1 else f"WHERE hash(id) < CAST({a.frac!r} * 18446744073709551615 AS UBIGINT)"
     starts = f"list_distinct(list_append(range(0, greatest(L - {a.piece}, 0) + 1, {a.step}), greatest(L - {a.piece}, 0)))"
-    src = f"""WITH reps AS (SELECT DISTINCT id FROM (SELECT CAST(substr(m, 5) AS BIGINT) AS id
-                        FROM read_csv('{a.clusters}', delim='\t', header=false, columns={{'r': 'VARCHAR', 'm': 'VARCHAR'}}))
-                        {cut}),
-          s AS (SELECT protein_id, sequence, length(sequence) AS L, {SHARD.format(n=a.shards)} AS shard
-                FROM read_parquet('{a.release}/mgy_protein_sequences.parquet') SEMI JOIN reps ON protein_id = reps.id)"""
+    shutil.rmtree(d / "proteins", ignore_errors=True)
     con.execute(f"""
         COPY (
-          {src},
-          p AS (SELECT protein_id, sequence, shard, unnest({starts}) AS b FROM s)
-          SELECT shard, '>' || printf('MGYP%012d', protein_id) || '_' || b, substr(sequence, b + 1, {a.piece}) FROM p
-        ) TO '{Path(a.dir) / 'fasta'}' (FORMAT csv, DELIMITER E'\n', HEADER false, QUOTE '', ESCAPE '',
-                                         PARTITION_BY (shard), COMPRESSION gzip, OVERWRITE_OR_IGNORE)""")
-    # each shard's pieces, so every shard's MMseqs2 keys (from offs[k]) are known before any shard runs
-    n = dict(con.execute(f"{src} SELECT shard, sum(len({starts})) FROM s GROUP BY shard").fetchall())
-    offs = [0]
+          WITH reps AS (SELECT id FROM (SELECT CAST(substr(m, 5) AS BIGINT) AS id
+                        FROM read_csv('{a.clusters}', delim='\t', header=false, columns={{'r': 'VARCHAR', 'm': 'VARCHAR'}}))
+                        {cut})
+          SELECT protein_id, sequence, {SHARD.format(n=a.shards)} AS shard
+          FROM read_parquet('{a.release}/mgy_protein_sequences.parquet') SEMI JOIN reps ON protein_id = reps.id
+        ) TO '{d / 'proteins'}' (FORMAT parquet, PARTITION_BY (shard), OVERWRITE_OR_IGNORE)""")
+    offs = [0]  # every shard's MMseqs2 keys (from offs[k]) are known before any shard runs
     for k in range(a.shards):
-        offs.append(offs[-1] + int(n.get(k, 0)))
-    (Path(a.dir) / "shards.json").write_text(json.dumps(offs))
-    shutil.rmtree(Path(a.dir) / "duckdb_tmp", ignore_errors=True)
-
+        src, out = d / "proteins" / f"shard={k}", d / "fasta" / f"shard={k}"
+        n = 0
+        if src.exists():  # no proteins in this shard: a small fraction
+            out.mkdir(parents=True, exist_ok=True)
+            n = con.execute(f"""
+                COPY (
+                  WITH s AS (SELECT protein_id, sequence, length(sequence) AS L FROM read_parquet('{src}/*.parquet')),
+                  p AS (SELECT protein_id, sequence, unnest({starts}) AS b FROM s)
+                  SELECT '>' || printf('MGYP%012d', protein_id) || '_' || b, substr(sequence, b + 1, {a.piece}) FROM p
+                ) TO '{out / 'pieces.fa.gz'}' (FORMAT csv, DELIMITER E'\n', HEADER false, QUOTE '', ESCAPE '',
+                                                COMPRESSION gzip)""").fetchone()[0]
+            shutil.rmtree(src)
+        offs.append(offs[-1] + n)
+    (d / "shards.json").write_text(json.dumps(offs))
+    shutil.rmtree(d / "proteins", ignore_errors=True)
+    shutil.rmtree(d / "duckdb_tmp", ignore_errors=True)
 
 def level(a):
     """A clustering DB as (rep, member) keys, applied to the owner table (piece -> current cluster), or starting it."""
