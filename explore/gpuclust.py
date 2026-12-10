@@ -660,7 +660,7 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
     # the round's sequences on the device if they fit beside a range's working set; otherwise each range's pieces are
     # staged to the device (one gather a piece a range). numpy: all on the host.
     X = None
-    if xp is np:
+    if xp is np and not STAGE:  # STAGE: the staged path on the host too, for the self-test
         X = rows(0, n)
     elif not STAGE and on_device(n, x.shape[1], xp.cuda.Device().mem_info[0], o.range_rows):
         X = xp.empty((n, x.shape[1]), x.dtype)
@@ -699,8 +699,8 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
                 xs, ls, mi, ci = X, dl, mem, cen
             else:  # this range's pieces to the device, the edges renumbered into them
                 inv = xp.unique(xp.concatenate([mem, cen]))
-                hi = host(inv)
-                xs, ls = dev(take(x, hi if sub is None else sub[hi])), dl[inv]
+                ix = host(inv)
+                xs, ls = dev(take(x, ix if sub is None else sub[ix])), dl[inv]
                 mi, ci = xp.searchsorted(inv, mem).astype(xp.int32), xp.searchsorted(inv, cen).astype(xp.int32)
             ok = xp.zeros(len(mem), bool)
             t1 = now()
