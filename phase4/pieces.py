@@ -117,6 +117,25 @@ def chop(a):
     shutil.rmtree(d / "proteins", ignore_errors=True)
     shutil.rmtree(d / "duckdb_tmp", ignore_errors=True)
 
+REKEY = "{off} + ((CAST(k AS HUGEINT) - {base}) % 4294967296 + 4294967296) % 4294967296"
+
+
+def rekey(a):
+    """A shard's keys from --off, in its sequence and header indexes (its lookup keeps them from 0: compose adds the
+    offset). Not createdb's --id-offset: an int in MMseqs2 20, read with atoi, so past 2**31 it wraps mod 2**32 (keys
+    near 2**64). Keys 0..n-1 (createdb without an offset) move up by --off; any others are --off mod 2**32 on (wrapped,
+    or already rekeyed) and are mended mod 2**32: a shard holds < 2**32 pieces."""
+    con = connect(Path(a.db).parent, a.threads, a.mem_gb)
+    for f in (f"{a.db}.index", f"{a.db}_h.index"):
+        src = f"read_csv('{f}', delim='\t', header=false, columns={{'k': 'UBIGINT', 'o': 'UBIGINT', 'l': 'UBIGINT'}})"
+        top, n = con.execute(f"SELECT max(k), count(*) FROM {src}").fetchone()
+        rk = REKEY.format(off=a.off, base=0 if top < n else a.off)
+        con.execute(f"COPY (SELECT CAST({rk} AS UBIGINT), o, l FROM {src}) TO '{f}.tmp' "
+                    f"(FORMAT csv, DELIMITER '\t', HEADER false)")
+        os.replace(f"{f}.tmp", f)
+    shutil.rmtree(Path(a.db).parent / "duckdb_tmp", ignore_errors=True)
+
+
 def level(a):
     """A clustering DB as (rep, member) keys, applied to the owner table (piece -> current cluster), or starting it."""
     d = Path(a.dir)
@@ -394,12 +413,13 @@ class Ladder:
                 if not fa:
                     raise SystemExit(f"shard {k}: no FASTA in {d / 'fasta'} and no createdb@s{k}: rerun chop "
                                      f"(delete chop@all from {d / 'stages.tsv'})")
-                self.stage(f"createdb@s{k}", [*mm, "createdb", *fa, s / "in0", "--id-offset", offs[k],
-                                              "--shuffle", 0, "--compressed", 1])
+                self.stage(f"createdb@s{k}", [*mm, "createdb", *fa, s / "in0", "--shuffle", 0, "--compressed", 1])
                 got = sum(1 for _ in open(s / "in0.index"))
                 if got != offs[k + 1] - offs[k]:
                     raise SystemExit(f"shard {k}: {got} pieces in in0, chop counted {offs[k + 1] - offs[k]}")
                 shutil.rmtree(d / "fasta" / f"shard={k}", ignore_errors=True)
+            if f"linclust@s{k}" not in self.done:  # in0's keys from offs[k] (before linclust: it removes nothing)
+                self.stage(f"rekey@s{k}", [*me, "rekey", "--db", s / "in0", "--off", offs[k], *com])
             self.stage(f"linclust@s{k}", [*mm, "linclust", s / "in0", s / "clu0", s / "tmp", "--min-seq-id", 0.5,
                                           *cov, "--compressed", 1, *th, *mem])
             self.rm(s / "tmp")
@@ -605,6 +625,10 @@ def selftest():
     assert [g[0] for g in got] == [[0], [0], [0, 50], [0, 50, 100, 130]], got
     # 0 <- 1 <- 2 (1 hit by 0, 2 hit by 1): 0 centre, 1 joins 0, 2 a centre (its better candidate 1 is not one);
     # 3 hit by 2 and 0: joins 0; 4 hit by nothing: its own
+    wrap = 2**64 - 2**32 + 2_200_000_000  # atoi("2200000000") as a key: offset 2.2e9 wrapped
+    got = duckdb.sql(f"SELECT {REKEY.format(off=2_200_000_000, base=2_200_000_000)} FROM (VALUES ({wrap}::UBIGINT), "
+                     f"({wrap + 5}::UBIGINT), (2200000007::UBIGINT)) t(k)").fetchall()
+    assert [g[0] for g in got] == [2_200_000_000, 2_200_000_005, 2_200_000_007], got
     cand = np.array([[-1, -1], [0, -1], [1, -1], [2, 0], [-1, -1]])
     assert cover(cand).tolist() == [0, 0, 2, 0, 4], cover(cand)
     print("pieces selftest ok")
@@ -619,7 +643,7 @@ def main():
     common.add_argument("--threads", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", 8)))
     common.add_argument("--mem-gb", type=float, default=0)
     p = {n: sub.add_parser(n, parents=[common]) for n in ("ladder", "chop", "level", "level-concat", "plan", "reduce",
-                                                           "resolve", "compose")}
+                                                           "resolve", "compose", "rekey")}
     for n in ("ladder", "chop"):
         p[n].add_argument("--release", required=True)
         p[n].add_argument("--clusters", required=True)
@@ -659,6 +683,8 @@ def main():
     p["level"].add_argument("--name", required=True)
     p["plan"].add_argument("--owner", required=True)
     p["plan"].add_argument("--sources", required=True)
+    p["rekey"].add_argument("--db", required=True)
+    p["rekey"].add_argument("--off", type=int, required=True)
     sc = sub.add_parser("scale")
     sc.add_argument("dirs", nargs="+")
     sc.add_argument("--full-pieces", type=float, default=6.3e9)
@@ -667,7 +693,7 @@ def main():
     if a.cmd == "ladder" and a.join and a.rounds:
         ap.error("--join is for --rounds 0 (the rounds read each shard's own 30% clusters)")
     {"ladder": lambda a: Ladder(a).run(), "chop": chop, "level": level, "level-concat": level_concat,
-     "plan": plan, "reduce": reduce, "resolve": resolve, "compose": compose,
+     "plan": plan, "reduce": reduce, "resolve": resolve, "compose": compose, "rekey": rekey,
      "scale": scale, "modules": modules}[a.cmd](a)
 
 

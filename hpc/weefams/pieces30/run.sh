@@ -23,7 +23,8 @@
 # MGnify90 representatives (representative, member), whose members are the proteins used.
 # Settings: MEM_CHOP=256G (the full run's 1.66e9 representatives: 128G ran out), FRAC=1 (a hash fraction, for a trial), SHARDS=8, RUNG30=cluster, GRES=gpu:1, GRES_FINAL=$GRES, PARALLEL=2 (shard tasks at once: each holds about
 # 1/SHARDS of the disk), OUT=out; the shard and final jobs' CPUS_SHARD=64 MEM_SHARD=256G TIME_SHARD=4-00:00:00
-# CPUS_FINAL=64 MEM_FINAL=512G TIME_FINAL=3-00:00:00 (full-scale sizes: a trial needs far less, and a GPU node may
+# CPUS_FINAL=64 MEM_FINAL=512G TIME_FINAL=3-00:00:00, MEM_FINALGPU=$MEM_FINAL (440G for gpu:a100:4: those nodes
+# have 460000 MB) (full-scale sizes: a trial needs far less, and a GPU node may
 # have fewer cores or less memory). Resubmitting resumes each job after its last finished stage.
 # Output, for weefams: $OUT/clusters.tsv.gz (representative, member; members MGYP<12 digits>_<start>, the ladder's
 # CLUSTERS for pieces), $OUT/final.parquet (piece, cluster), $OUT/summary.json; costs in $OUT/stages*.tsv.
@@ -52,7 +53,7 @@ if [[ -z ${PART:-} ]]; then  # not one of the three jobs (even inside an allocat
             --gres="${GRES:-gpu:1}" "$cg" "${shard[@]}"); jobs+=("$sg")
         f=$(sub --export=ALL,PART=final --dependency=afterok:$sg "$cf" "${final[@]}"); jobs+=("$f")
         fg=$(sub --export=ALL,PART=finalgpu --dependency=afterok:$f --gres="${GRES_FINAL:-${GRES:-gpu:1}}" \
-            "$cg" "${final[@]}"); jobs+=("$fg")
+            "$cg" "${final[@]}" ${MEM_FINALGPU:+--mem=$MEM_FINALGPU}); jobs+=("$fg")
         fp=$(sub --export=ALL,PART=finalpost --dependency=afterok:$fg "$cf" "${final[@]}")
         echo "chop $c, shards $s, shards on the GPU $sg, final $f, final on the GPU $fg, final names $fp"
     else
