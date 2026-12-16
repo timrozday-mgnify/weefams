@@ -333,8 +333,10 @@ class Ladder:
             self.rm(w / "clu")
         return w / "prof"
 
-    def gpuclust(self, where, db, out):
-        """out: a clustering DB of db at 30% by gpuclust, in gpuclust's parts (its prep reads the DB itself): the hash
+    def gpuclust(self, where, db, out, reps=None):
+        """out.tsv (representative, member keys: as prefixid --tsv of a clustering DB, for level) of db at 30% by
+        gpuclust, and reps (the representatives' keys, .npy) if given; db an MMseqs2 DB or a .dbs.tsv (gpuclust prep
+        reads them itself). In gpuclust's parts: the hash
         ranges split over every GPU the job has (CUDA_VISIBLE_DEVICES), one task each; or, for the join with
         --gpu-tasks T, over T one-GPU jobs a round (--phase edges, edges_task), each round's cover in a CPU job
         (--phase post) after them."""
@@ -365,15 +367,14 @@ class Ladder:
                     self.stage(names[1], [[*py, "--part", "edges", w, "--round", r, "--task", k, *opt, "--host-gb", hg,
                                            *xo] for k in range(len(gpus))],
                                [None if g is None else {**os.environ, "CUDA_VISIBLE_DEVICES": g} for g in gpus])
-            self.stage(cover, [*py, "--part", "cover", w, *([f"{out}.tsv"] if r == rounds - 1 else []), "--round", r,
-                               *opt])
+            last = [f"{out}.tsv", *(["--reps", reps] if reps else [])] if r == rounds - 1 else []
+            self.stage(cover, [*py, "--part", "cover", w, *last, "--round", r, *opt])
             if split and r < rounds - 1 and any(not (w / f"acc{r + 1}_{k}.npy").exists() for k in range(split)):
                 raise Pause  # the next round's edges: one-GPU jobs
         if a.phase == "gpu" and where == "join":  # the rest of the final job needs no GPU
             raise Pause
         shutil.rmtree(w, ignore_errors=True)
-        self.stage(f"tsv2db@{where}", ["mmseqs", "tsv2db", f"{out}.tsv", out, "--output-dbtype", 6])
-        Path(f"{out}.tsv").unlink(missing_ok=True)
+        return Path(f"{out}.tsv")
 
     def edges_task(self):
         """--phase edges: task --shard of --gpu-tasks, round --gpu-round, of the join's gpuclust edges, on this job's
@@ -382,7 +383,11 @@ class Ladder:
         r, k, name = a.gpu_round, a.shard, f"gpuedges{a.gpu_round}t{a.shard}@join"
         if (w / f"acc{r}_{k}.npy").exists():
             return
-        hg = a.mem_gb * 0.15 if a.mem_gb else 150
+        # its k-mer buckets: 0.3 of the job (90 GB at MEM_TASK=300G: ~4 groups of hash ranges a task, so ~8 passes
+        # over the pieces, not ~14 at 27.5 GB); beside them ~40 GB (cut-offs, key lists, a range's pieces) and the
+        # packed x.npy's 77 GB of page cache. ponytail: each group hashes every piece again; spill each range's k-mer
+        # rows to node-local disk once a round if the kmers+edges timer stays large
+        hg = a.mem_gb * 0.3 if a.mem_gb else 150
         with self.local(w, [name]) as xo:
             self.stage(name, [sys.executable, GPUCLUST, "--part", "edges", w, "--round", r, "--task", k, *G30,
                               "--cov", a.cov, "--tasks", a.gpu_tasks, "--host-gb", hg, *xo])
@@ -482,15 +487,16 @@ class Ladder:
             for f in s.glob("in0*"):  # the pieces themselves; their headers and lookup stay (names)
                 if f.name in ("in0", "in0.index", "in0.dbtype") or f.name.startswith("in0.") and f.suffix.isdigit():
                     f.unlink()
-            if a.rung30 == "gpuclust":
-                self.gpuclust(f"s{k}", s / "cons0", s / "clu1")
+            if a.rung30 == "gpuclust":  # its TSV straight to level; the representatives' keys for the join
+                r1 = self.gpuclust(f"s{k}", s / "cons0", s / "clu1", s / "reps.npy")
             else:
                 how = ["cluster", "-s", a.s] if a.rung30 == "cluster" else ["linclust", *L13]
                 self.stage(f"cluster@s{k}", [*mm, how[0], s / "cons0", s / "clu1", s / "tmp", "--min-seq-id", 0.3,
                                              *cov, *how[1:], "--compressed", 1, *th, *mem])
-            self.rm(s / "tmp")
-            self.stage(f"levels@s{k}r1", [*mm, "prefixid", s / "clu1", s / "r1.tsv", "--tsv", 1, *th])
-            self.stage(f"owner@s{k}r1", [*me, "level", "--dir", d, "--tsv", s / "r1.tsv", "--owner",
+                self.rm(s / "tmp")
+                r1 = s / "r1.tsv"
+                self.stage(f"levels@s{k}r1", [*mm, "prefixid", s / "clu1", r1, "--tsv", 1, *th])
+            self.stage(f"owner@s{k}r1", [*me, "level", "--dir", d, "--tsv", r1, "--owner",
                                          d / f"owner_s{k}.parquet", "--out", d / f"owner_s{k}.parquet.1",
                                          "--name", f"cluster30@s{k}", *com])
             if (d / f"owner_s{k}.parquet.1").exists():
@@ -505,21 +511,24 @@ class Ladder:
         if a.join:  # across shards: the 30% representatives, Linclust at 30% on a 13-letter alphabet (linear)
             j = d / "join"
             j.mkdir(exist_ok=True)
-            if not (j / "reps.dbtype").exists():
+            if a.rung30 == "gpuclust":  # gpuclust reads each shard's representatives from its cons0 itself
+                (j / "in.dbs.tsv").write_text("".join(f"{d / f's{k}' / 'cons0'}\t{d / f's{k}' / 'reps.npy'}\n"
+                                                      for k in live))
+                jt = self.gpuclust("join", j / "in.dbs.tsv", j / "clu")
+            elif not (j / "reps.dbtype").exists():
                 parts = []
                 for k in live:
                     self.stage(f"reps@s{k}", [*mm, "createsubdb", d / f"s{k}" / "clu1", d / f"s{k}" / "cons0",
                                               d / "work" / f"reps{k}", "--subdb-mode", 0])
                     parts.append(d / "work" / f"reps{k}")
                 self.concat("join", parts, j / "reps")
-            if a.rung30 == "gpuclust":
-                self.gpuclust("join", j / "reps", j / "clu")
-            else:
+            if a.rung30 != "gpuclust":
                 self.stage("join@all", [*mm, "linclust", j / "reps", j / "clu", j / "tmp", "--min-seq-id", 0.3, *cov,
                                         *L13, "--compressed", 1, *th, *mem])
-            self.rm(j / "tmp")
-            self.stage("levels@join", [*mm, "prefixid", j / "clu", j / "join.tsv", "--tsv", 1, *th])
-            self.stage("owner@join", [*me, "level", "--dir", d, "--tsv", j / "join.tsv", "--owner",
+                self.rm(j / "tmp")
+                jt = j / "join.tsv"
+                self.stage("levels@join", [*mm, "prefixid", j / "clu", jt, "--tsv", 1, *th])
+            self.stage("owner@join", [*me, "level", "--dir", d, "--tsv", jt, "--owner",
                                       d / "owner.parquet", "--out", d / "owner.parquet.1", "--name", "join30", *com])
             if (d / "owner.parquet.1").exists():
                 os.replace(d / "owner.parquet.1", d / "owner.parquet")
@@ -748,6 +757,9 @@ def main():
     a = ap.parse_args()
     if a.cmd == "ladder" and a.join and a.rounds:
         ap.error("--join is for --rounds 0 (the rounds read each shard's own 30% clusters)")
+    if a.cmd == "ladder" and a.rung30 == "gpuclust" and a.rounds:
+        ap.error("--rung30 gpuclust is for --rounds 0 (the rounds read each shard's clu1 as an MMseqs2 DB; gpuclust's "
+                 "rung writes a TSV)")
     {"ladder": lambda a: Ladder(a).run(), "chop": chop, "level": level, "level-concat": level_concat,
      "plan": plan, "reduce": reduce, "resolve": resolve, "compose": compose, "rekey": rekey,
      "scale": scale, "modules": modules}[a.cmd](a)

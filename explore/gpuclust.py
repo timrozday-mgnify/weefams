@@ -25,7 +25,8 @@ The settings measured against MMseqs2 (pfam sample, docs/weefams-pieces-hpc.md):
   python explore/gpuclust.py IN.faa[.gz] OUT.tsv [options]     (no arguments: the self-test)
 Or in parts, across jobs (the same clusters), for inputs too large for one GPU job:
   gpuclust.py --part prep IN DIR [--keys K]           DIR/x.npy (n x L residues, 3 a uint16), width.npy (L), lens.npy,
-                                                      ids.npy; IN a FASTA or an
+                                                      ids.npy; IN a FASTA, a .dbs.tsv (lines DB<TAB>KEYS.npy:
+                                                      those entries of each DB, in turn), or an
                                                       MMseqs2 sequence DB (its keys as ids)
   for each round r (as --rounds), with the same options:
     gpuclust.py --part cuts DIR --round r [options]: DIR/cut{r}.npy, which the edges tasks then share (optional)
@@ -255,20 +256,59 @@ def read_db(db, out=None, rust=None):
             subprocess.run(["mmseqs", "convert2fasta", db, f"{t}/in.faa", "-v", "1"], check=True)
             _, x, lens = read(f"{t}/in.faa", names=False, out=out)
         return ids_of(argparse.Namespace(keys=f"{db}.index"), None, len(lens)), x, lens
+    keys, offs, ln = db_index(db, h)
+    n, w = len(keys), max(int(ln.max()) - 2, 1) if len(keys) else 1  # an entry: the residues, a newline and a 0
+    x = open_memmap(out, "w+", np.uint8, (n, w)) if out else np.empty((n, w), np.uint8)
+    lens = np.empty(n, np.int32)
+    db_fill(db, h, offs, ln, x, lens)
+    return keys, x, lens
+
+
+def db_index(db, h):
+    """An MMseqs2 DB's index (by gpuhost): keys, data offsets, entry lengths."""
     idx = f"{db}.index".encode()
     n = h.index_count(idx)
     keys, offs, ln = np.empty(n, np.int64), np.empty(n, np.uint64), np.empty(n, np.uint64)
     assert n >= 0 and h.index_read(idx, _p(keys), _p(offs), _p(ln), ctypes.c_size_t(n)) == 0, f"{db}.index: unreadable"
-    w = max(int(ln.max()) - 2, 1) if n else 1  # an entry: the residues, a newline and a 0
-    x = open_memmap(out, "w+", np.uint8, (n, w)) if out else np.empty((n, w), np.uint8)
+    return keys, offs, ln
+
+
+def db_fill(db, h, offs, ln, x, lens):
+    """The entries at offs (of lengths ln) of db into rows of x (contiguous; residue codes) and lens, by gpuhost."""
     files = [db] if Path(db).exists() else sorted(map(str, Path(db).parent.glob(Path(db).name + ".[0-9]*")),
                                                   key=lambda f: int(f.rsplit(".", 1)[1]))
     comp = int.from_bytes(Path(f"{db}.dbtype").read_bytes()[:4], "little") >> 31  # MMseqs2's compressed bit
-    lens = np.empty(n, np.int32)
     r = h.fill((ctypes.c_char_p * len(files))(*[f.encode() for f in files]), ctypes.c_size_t(len(files)), ctypes.c_int(comp),
-               _p(offs), _p(ln), ctypes.c_size_t(n), ctypes.c_size_t(w), _p(LUT), ctypes.c_uint8(AA.index("X")), _p(x), _p(lens))
-    assert r == 0, f"{db}: entry {r - 1} can't be read, or is longer than {w}"
-    return keys, x, lens
+               _p(offs), _p(ln), ctypes.c_size_t(len(offs)), ctypes.c_size_t(x.shape[1]), _p(LUT),
+               ctypes.c_uint8(AA.index("X")), _p(x), _p(lens))
+    assert r == 0, f"{db}: entry {r - 1} can't be read, or is longer than {x.shape[1]}"
+
+
+def read_dbs(manifest, out=None):
+    """A .dbs.tsv (lines DB<TAB>KEYS.npy) -> (keys, x, lens) as read_db of the DBs' concatenation, each DB's entries
+    whose keys are in its KEYS.npy only (e.g. a shard's 30% representatives from its cons0), in index order: no
+    createsubdb or concatdbs copies. gpuhost only."""
+    from numpy.lib.format import open_memmap
+    h = lib()
+    if not h:
+        raise SystemExit("gpuclust: a .dbs.tsv input needs gpuhost (gpuhost/, as in the image)")
+    parts = []
+    for ln_ in Path(manifest).read_text().splitlines():
+        db, sub = ln_.split("\t")
+        keys, offs, ln = db_index(db, h)
+        want = np.unique(np.load(sub).astype(np.int64))
+        keep = seen([want], keys)
+        if keep.sum() != len(want):
+            raise SystemExit(f"{db}: {len(want) - keep.sum():,} of {sub}'s keys are not in it")
+        parts.append((db, keys[keep], offs[keep], ln[keep]))
+    n = sum(len(p[1]) for p in parts)
+    w = max([max(int(p[3].max()) - 2, 1) for p in parts if len(p[1])] or [1])
+    x = open_memmap(out, "w+", np.uint8, (n, w)) if out else np.empty((n, w), np.uint8)
+    lens, a = np.empty(n, np.int32), 0
+    for db, _, offs, ln in parts:
+        db_fill(db, h, offs, ln, x[a:a + len(offs)], lens[a:a + len(offs)])
+        a += len(offs)
+    return np.concatenate([p[1] for p in parts]), x, lens
 
 
 def hashes(xc, lc, alph, k, seed):
@@ -826,6 +866,7 @@ def parser():
     ap.add_argument("--task", type=int, default=0)
     ap.add_argument("--tasks", type=int, default=1)
     ap.add_argument("--x", help="cuts, edges: DIR/x.npy from elsewhere (a copy on node-local disk)")
+    ap.add_argument("--reps", help="cover: also write the representatives' ids (sorted int64 .npy) here")
     return ap
 
 
@@ -918,11 +959,13 @@ def selftest():
             run_("--part", "cuts", d / "w", "--round", r, *opts)
         for k in range(2):
             run_("--part", "edges", d / "w", "--round", r, "--task", k, "--tasks", 2, *opts)
-        run_("--part", "cover", d / "w", *([d / "parts.tsv"] if r else []), "--round", r, "--tasks", 2, *opts)
+        run_("--part", "cover", d / "w", *([d / "parts.tsv", "--reps", d / "reps.npy"] if r else []), "--round", r,
+             "--tasks", 2, *opts)
     assert (np.load(d / "w" / "centre1.npy") == many).all()
     po, s1 = parser().parse_args(opts), uniq(np.load(d / "w" / "centre0.npy"))  # cut1.npy: as a task makes them
     assert (np.load(d / "w" / "cut1.npy") == cuts(lambda a, b: dev(x[s1[a:b]]), dev(lens[s1]), len(s1), po, 2)).all()
     assert (d / "all.tsv").read_text() == (d / "parts.tsv").read_text()
+    assert (np.load(d / "reps.npy") == np.unique(np.load(d / "w" / "ids.npy")[many])).all()
     assert seen([np.array([2, 5, 9])], np.array([1, 5, 9, 10])).tolist() == [False, True, True, False]
     ch = []
     for k in range(1, 9):
@@ -961,6 +1004,22 @@ def selftest():
                 ids, xd_, ld_ = read_db(db, rust=v)
                 assert (ids == np.arange(len(fam))).all() and (xd_ == x).all() and (ld_ == lens).all(), (comp, v)
         run_("--part", "prep", d / "db1", d / "wdb")
+        if lib():  # a .dbs.tsv: two DBs (the second's keys from 100), a subset of each: those rows, in turn
+            h = len(fam) // 2
+            (d / "a.faa").write_text("".join(f">s{i}\n{q}\n" for i, q in enumerate(fam[:h])))
+            (d / "b.faa").write_text("".join(f">s{i}\n{q}\n" for i, q in enumerate(fam[h:])))
+            for nm, off in (("a", 0), ("b", 100)):
+                subprocess.run(["mmseqs", "createdb", d / f"{nm}.faa", d / f"db_{nm}", "--compressed", "1", "--shuffle",
+                                "0", "--id-offset", str(off), "-v", "1"], check=True)
+            ka, kb = np.arange(0, h, 2), 100 + np.arange(0, len(fam) - h, 3)
+            np.save(d / "ka.npy", ka[::-1]), np.save(d / "kb.npy", kb)  # any order
+            (d / "in.dbs.tsv").write_text(f"{d / 'db_a'}\t{d / 'ka.npy'}\n{d / 'db_b'}\t{d / 'kb.npy'}\n")
+            run_("--part", "prep", d / "in.dbs.tsv", d / "wm")
+            xw, unw = load_x(d / "wm")
+            xm, rows = unw(np.asarray(xw)), np.concatenate([ka, kb - 100 + h])
+            assert (np.load(d / "wm" / "ids.npy") == np.concatenate([ka, kb])).all()
+            assert (xm == x[rows][:, :xm.shape[1]]).all()  # its width: the longest of those rows
+            assert (np.load(d / "wm" / "lens.npy") == lens[rows]).all()
         xw, unw = load_x(d / "wdb")
         assert (unw(np.asarray(xw)) == x).all() and (np.load(d / "wdb" / "ids.npy") == np.arange(len(fam))).all()
     print(f"selftest ok ({'GPU' if xp is not np else 'numpy'}; host: {'gpuhost' if lib() else 'numpy'})")
@@ -1013,7 +1072,9 @@ def main():
     if a.part == "prep":  # IN (FASTA, or an MMseqs2 sequence DB) DIR
         d = Path(a.out)
         d.mkdir(parents=True, exist_ok=True)
-        if Path(f"{a.inp}.dbtype").exists():
+        if a.inp.endswith(".dbs.tsv"):
+            ids, x, lens = read_dbs(a.inp, out=d / "x8.npy")
+        elif Path(f"{a.inp}.dbtype").exists():
             ids, x, lens = read_db(a.inp, out=d / "x8.npy")
         else:
             names, x, lens = read(a.inp, names=not a.keys, out=d / "x8.npy")
@@ -1065,6 +1126,9 @@ def main():
         np.save(d / f"centre{a.round}.npy", centre)
         if a.out:
             write(a.out, np.load(d / "ids.npy"), centre)
+        if a.reps:  # the representatives' ids (keys), sorted: e.g. a shard's, for the join's prep (a .dbs.tsv)
+            np.save(f"{a.reps}.tmp.npy", np.sort(np.load(d / "ids.npy")[uniq(centre)]))
+            os.replace(f"{a.reps}.tmp.npy", a.reps)
         return report(f"cover round {a.round}", n, t, centre)
     names, x, lens = read(a.inp, names=not a.keys)
     ids = ids_of(a, names, len(lens))
