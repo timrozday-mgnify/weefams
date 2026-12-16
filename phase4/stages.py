@@ -203,6 +203,9 @@ def shard_index(a):
     print(f"{total:,} proteins in {len(shards)} shards from {len(parts)} parts")
 
 
+CHUNK_MAX = 50_000
+
+
 def split_profiles(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -214,9 +217,10 @@ def split_profiles(a):
             hmms += list(hf)
     prev = json.load(open(a.prev)) if a.prev else {"profile_end": 0, "window_end": 0}
     pid, wid = prev["profile_end"], prev["window_end"]
-    cuts = np.linspace(0, len(hmms), a.chunks + 1).astype(int)
+    n_chunks = max(a.chunks, -(-len(hmms) // CHUNK_MAX))  # kfpfam's index holds < 65,536 profiles a chunk
+    cuts = np.linspace(0, len(hmms), n_chunks + 1).astype(int)
     chunks = []
-    for c in range(a.chunks):
+    for c in range(n_chunks):
         part = hmms[cuts[c]:cuts[c + 1]]
         path = out / f"chunk_{a.round}_{c}.hmm"
         with open(path, "wb") as f:
@@ -229,7 +233,7 @@ def split_profiles(a):
         wid += sum(nwin)
     json.dump({"round": a.round, "chunks": chunks, "profile_end": pid, "window_end": wid,
                "profile_start": prev["profile_end"]}, open(out / f"profiles_{a.round}.json", "w"), indent=1)
-    print(f"round {a.round}: {len(hmms)} profiles in {a.chunks} chunks, windows {prev['window_end']}..{wid}")
+    print(f"round {a.round}: {len(hmms)} profiles in {n_chunks} chunks, windows {prev['window_end']}..{wid}")
 
 
 def prep_chunk(a):
@@ -1247,11 +1251,12 @@ def profile_extract(a):
     protein (a protein may have several, in one cluster or several)."""
     d = Path(a.dir)
     sh = json.load(open(d / "proteins.json"))["shards"][a.shard]
-    pm = np.load(d / "pmembers.npy")
+    pm = np.load(d / "pmembers.npy", mmap_mode="r")  # ~32 B a member: GBs at full scale, read by every shard's task
+    ids = pm["id"]
     per = [[] for _ in range(a.of)]
     for name, seq in read_fasta(d / sh["path"]):
         name = name[1:].split(None, 1)[0]
-        i, j = np.searchsorted(pm["id"], mgyp(name), "left"), np.searchsorted(pm["id"], mgyp(name), "right")
+        i, j = np.searchsorted(ids, mgyp(name), "left"), np.searchsorted(ids, mgyp(name), "right")
         for k, lo, n in pm[["k", "lo", "n"]][i:j].tolist():
             per[k % a.of].append((k, f"{name}_{lo}" if n else name, seq[lo:lo + n] if n else seq))
     for b, rows in enumerate(per):

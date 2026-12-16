@@ -95,6 +95,39 @@ cd weefams/pieces30 && RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv bash
   a linear one on GPUs, `GRES` default `gpu:1`), `PARALLEL` (2 shards at once), `OUT`.
 - **Output:** `$OUT/clusters.tsv.gz`, the weefams `CLUSTERS` for pieces.
 
+## reps, then the ladder over piece clusters
+
+Weefams from pieces30's 30% clusters (`docs/weefams-fullscale.md`, stage 0 then A). The ladder needs the proteins the
+pieces were cut from, whole: `reps/run.sh` writes them (`pieces.py chop --whole`, the same `FRAC` and hash as
+pieces30's chop), one gzip FASTA a shard, so the ladder's first rung shards them in parallel.
+
+```bash
+# 1. the trial: pieces30's 1/64 run (g0.015625r: 26.0 M proteins, 70.2 M pieces, 22.5 M clusters)
+cd weefams/reps && RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv FRAC=0.015625 OUT=f0.015625 sbatch run.sh
+mkdir ../ladder-p64 && cp ../ladder/run.sh ../ladder-p64/ && cd ../ladder-p64
+PROTEINS="$PWD/../reps/f0.015625/fasta/proteins_*.fa.gz" CLUSTERS=../pieces30/g0.015625r/clusters.tsv.gz \
+    LADDER="100 25 10 5" PER=1000000 FRAC=0.08 sbatch run.sh
+# 2. full scale, once pieces30's full run has written out/clusters.tsv.gz
+cd weefams/reps && RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv SHARDS=64 OUT=full sbatch run.sh
+mkdir ../ladder-pfull && cp ../ladder/run.sh ../ladder-pfull/ && cd ../ladder-pfull
+PROTEINS="$PWD/../reps/full/fasta/proteins_*.fa.gz" CLUSTERS=../pieces30/out/clusters.tsv.gz \
+    LADDER="<from the trial>" sbatch run.sh
+```
+
+- **No `SAMPLE`:** a pieces30 trial is already a hash fraction of the proteins, and its clusters were made at that
+  density, so `reps` with the same `FRAC` gives exactly its proteins.
+- **Rung sizes:** at 1/64, ≥ 100 members is 46.6 k clusters and ≥ 25 is 199 k. A full-scale cluster holds about 64×
+  its trial members, so the trial's `100 25` stands for about `6400 1600` at full scale. Set the full `LADDER` (from
+  ≥ 1,000, `weefams-fullscale.md`) from the trial's `pclusters.tsv` counts and each rung's SEARCH CPU in `trace.tsv`.
+  Never the default `50 25 10 5` at full scale: ≥ 50 there is tens of millions of profiles.
+- **Chunks:** SPLIT_PROFILES makes at least one chunk per 50,000 profiles (kfpfam's index holds < 65,536), whatever
+  `CHUNKS` says, so a large rung doesn't fail in PREP_CHUNK. SEARCH tasks are shards × chunks.
+- **Members:** `min_members` counts pieces; each profile is built from ≤ 500 pieces of 100 aa (PEXTRACT cuts them),
+  so initial profiles are about 100 columns.
+- **PCLUSTERS** reads the whole table in one Python pass each rung (~4.5 × 10⁹ rows at full scale: hours; 72 h
+  allowed). Its `pmembers.npy` is 32 B a member used; PEXTRACT maps it rather than loading it.
+- **Then Stage B** (`recruit/`, `FROM=../ladder-p64`, the same `PROTEINS`).
+
 ## gpuclust
 
 The benchmark of `explore/gpuclust.py`, the Linclust-shaped clusterer in CuPy, on one GPU (`docs/weefams-pieces-hpc.md`,

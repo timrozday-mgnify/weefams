@@ -100,17 +100,20 @@ def chop(a):
           FROM read_parquet('{a.release}/mgy_protein_sequences.parquet') SEMI JOIN reps ON protein_id = reps.id
         ) TO '{d / 'proteins'}' (FORMAT parquet, PARTITION_BY (shard), OVERWRITE_OR_IGNORE)""")
     offs = [0]  # every shard's MMseqs2 keys (from offs[k]) are known before any shard runs
+    # --whole: the proteins themselves, D/fasta/proteins_<k>.fa.gz, the weefams ladder's PROTEINS for these pieces
+    sel = ("SELECT '>' || printf('MGYP%012d', protein_id), sequence FROM read_parquet('{src}/*.parquet')" if a.whole else
+           f"""WITH s AS (SELECT protein_id, sequence, length(sequence) AS L FROM read_parquet('{{src}}/*.parquet')),
+                  p AS (SELECT protein_id, sequence, unnest({starts}) AS b FROM s)
+                  SELECT '>' || printf('MGYP%012d', protein_id) || '_' || b, substr(sequence, b + 1, {a.piece}) FROM p""")
     for k in range(a.shards):
-        src, out = d / "proteins" / f"shard={k}", d / "fasta" / f"shard={k}"
+        src = d / "proteins" / f"shard={k}"
+        out = d / "fasta" / (f"proteins_{k:03d}.fa.gz" if a.whole else f"shard={k}/pieces.fa.gz")
         n = 0
         if src.exists():  # no proteins in this shard: a small fraction
-            out.mkdir(parents=True, exist_ok=True)
+            out.parent.mkdir(parents=True, exist_ok=True)
             n = con.execute(f"""
-                COPY (
-                  WITH s AS (SELECT protein_id, sequence, length(sequence) AS L FROM read_parquet('{src}/*.parquet')),
-                  p AS (SELECT protein_id, sequence, unnest({starts}) AS b FROM s)
-                  SELECT '>' || printf('MGYP%012d', protein_id) || '_' || b, substr(sequence, b + 1, {a.piece}) FROM p
-                ) TO '{out / 'pieces.fa.gz'}' (FORMAT csv, DELIMITER E'\n', HEADER false, QUOTE '', ESCAPE '',
+                COPY ({sel.format(src=src)}
+                ) TO '{out}' (FORMAT csv, DELIMITER E'\n', HEADER false, QUOTE '', ESCAPE '',
                                                 COMPRESSION gzip)""").fetchone()[0]
             shutil.rmtree(src)
         offs.append(offs[-1] + n)
@@ -710,6 +713,7 @@ def main():
         p[n].add_argument("--piece", type=int, default=PIECE)
         p[n].add_argument("--step", type=int, default=STEP)
         p[n].add_argument("--shards", type=int, default=8)
+    p["chop"].add_argument("--whole", action="store_true", help="whole proteins, not pieces (the ladder's PROTEINS)")
     for n in ("ladder", "chop", "compose"):
         p[n].add_argument("--frac", type=float, default=1.0)
     for n in ("ladder", "chop", "level", "level-concat", "compose"):
