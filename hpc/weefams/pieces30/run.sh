@@ -17,6 +17,10 @@
 # the representatives, the join's prep) -> finalgpu (the join's edges and covers) -> finalpost (CPU: the names).
 # The GPU jobs have CPUS_GPU=16 cores, the memory and time of their CPU job, and log nvidia-smi every 15 s to
 # $OUT/gpu_<job>_<task>.csv (utilization.gpu: the share of time a kernel ran).
+# FINAL_TASKS=T (e.g. 8): instead of finalgpu, the join's edges as T one-GPU jobs a round (GRES_TASK=gpu:1,
+# MEM_TASK=300G, CPUS_GPU cores, TIME_FINAL), each on whatever node has room, so each node caches the join's sequences
+# for itself; each round's cover in a CPU job after them: final -> edges0 (array) -> cover0 -> edges1 (array) ->
+# finalpost. LOCAL=DIR (node-local disk, e.g. /tmp, ~80 GB free): the GPU jobs read the sequences from a copy there.
 # Submit from this directory, without sbatch (it submits the three jobs itself):
 #   RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv bash run.sh
 # RELEASE: the MGnify Proteins release directory (mgy_protein_sequences.parquet); CLUSTERS: the 30% table of the
@@ -37,7 +41,7 @@ sif=../weefams_0.16.sif
 [[ -f $sif ]] || { echo "no $sif: run 00-container first" >&2; exit 1; }
 
 if [[ -z ${PART:-} ]]; then  # not one of the three jobs (even inside an allocation, or under sbatch): submit them (sizes for the full run: docs/weefams-pieces-hpc.md)
-    export RELEASE CLUSTERS SHARDS OUT FRAC RUNG30=${RUNG30:-cluster}
+    export RELEASE CLUSTERS SHARDS OUT FRAC RUNG30=${RUNG30:-cluster} FINAL_TASKS=${FINAL_TASKS:-0} LOCAL=${LOCAL:-}
     shard=(--mem="${MEM_SHARD:-256G}" --time="${TIME_SHARD:-4-00:00:00}") final=(--mem="${MEM_FINAL:-512G}" --time="${TIME_FINAL:-3-00:00:00}")
     cs=--cpus-per-task="${CPUS_SHARD:-64}" cf=--cpus-per-task="${CPUS_FINAL:-64}" cg=--cpus-per-task="${CPUS_GPU:-16}"
     jobs=()
@@ -52,10 +56,21 @@ if [[ -z ${PART:-} ]]; then  # not one of the three jobs (even inside an allocat
         sg=$(sub --export=ALL,PART=shardgpu --dependency=aftercorr:$s --array=0-$((SHARDS - 1))%${PARALLEL:-2} \
             --gres="${GRES:-gpu:1}" "$cg" "${shard[@]}"); jobs+=("$sg")
         f=$(sub --export=ALL,PART=final --dependency=afterok:$sg "$cf" "${final[@]}"); jobs+=("$f")
-        fg=$(sub --export=ALL,PART=finalgpu --dependency=afterok:$f --gres="${GRES_FINAL:-${GRES:-gpu:1}}" \
-            "$cg" "${final[@]}" ${MEM_FINALGPU:+--mem=$MEM_FINALGPU}); jobs+=("$fg")
-        fp=$(sub --export=ALL,PART=finalpost --dependency=afterok:$fg "$cf" "${final[@]}")
-        echo "chop $c, shards $s, shards on the GPU $sg, final $f, final on the GPU $fg, final names $fp"
+        if (( FINAL_TASKS > 0 )); then  # gpuclust's 2 rounds (pieces.py G30), each: T one-GPU jobs, then a cover
+            prev=$f got=""
+            for r in 0 1; do
+                e=$(sub --export=ALL,PART=finaledges,ROUND=$r --dependency=afterok:$prev --array=0-$((FINAL_TASKS - 1)) \
+                    --gres="${GRES_TASK:-gpu:1}" "$cg" --mem="${MEM_TASK:-300G}" --time="${TIME_FINAL:-3-00:00:00}"); jobs+=("$e")
+                prev=$(sub --export=ALL,PART=finalpost --dependency=afterok:$e "$cf" "${final[@]}"); jobs+=("$prev")
+                got+=" round $r: edges $e, cover $prev;"
+            done
+            echo "chop $c, shards $s, shards on the GPU $sg, final $f;$got the last cover also writes the names"
+        else
+            fg=$(sub --export=ALL,PART=finalgpu --dependency=afterok:$f --gres="${GRES_FINAL:-${GRES:-gpu:1}}" \
+                "$cg" "${final[@]}" ${MEM_FINALGPU:+--mem=$MEM_FINALGPU}); jobs+=("$fg")
+            fp=$(sub --export=ALL,PART=finalpost --dependency=afterok:$fg "$cf" "${final[@]}")
+            echo "chop $c, shards $s, shards on the GPU $sg, final $f, final on the GPU $fg, final names $fp"
+        fi
     else
         f=$(sub --export=ALL,PART=final --dependency=afterok:$s "$cf" "${final[@]}")
         echo "chop $c, shards $s, final $f"
@@ -67,13 +82,14 @@ case $PART in  # the job -> pieces.py's part and phase
     chop) part=chop phase=all ;;
     shard | final) part=$PART phase=all && [[ ${RUNG30:-cluster} != gpuclust ]] || phase=pre ;;
     shardgpu | finalgpu) part=${PART%gpu} phase=gpu ;;
+    finaledges) part=final phase=edges ;;
     finalpost) part=final phase=post ;;
     *) echo "PART=$PART: not a job of this pipeline" >&2; exit 1 ;;
 esac
-if [[ $phase == gpu ]] && command -v nvidia-smi > /dev/null; then
+if [[ $phase == gpu || $phase == edges ]] && command -v nvidia-smi > /dev/null; then
     mkdir -p "$OUT"
     nvidia-smi --query-gpu=timestamp,index,utilization.gpu,utilization.memory,memory.used,power.draw,clocks.sm \
-        --format=csv -l 15 > "$OUT/gpu_${PART}_${SLURM_ARRAY_TASK_ID:-0}.csv" &
+        --format=csv -l 15 > "$OUT/gpu_${PART}${ROUND:-}_${SLURM_ARRAY_TASK_ID:-0}.csv" &
     smi=$!
     trap 'kill $smi 2> /dev/null || true' EXIT
 fi
@@ -81,11 +97,12 @@ fi
 bin=$(command -v apptainer || command -v singularity)
 release=$(realpath -s "$RELEASE") clusters=$(realpath -s "$CLUSTERS")
 binds=()
-for p in "$release" "$clusters" "$(realpath "$RELEASE")" "$(realpath "$CLUSTERS")" "$(realpath "$PWD")"; do
+for p in "$release" "$clusters" "$(realpath "$RELEASE")" "$(realpath "$CLUSTERS")" "$(realpath "$PWD")" ${LOCAL:+"$LOCAL"}; do
     t=/$(cut -d/ -f2 <<< "$p"); [[ " ${binds[*]-} " == *" $t "* ]] || binds+=(-B "$t")
 done
-nv=() && [[ $phase != gpu ]] || nv=(--nv)
+nv=() && [[ $phase != gpu && $phase != edges ]] || nv=(--nv)
 "$bin" exec ${nv[@]+"${nv[@]}"} "${binds[@]}" "$sif" python /opt/mgx/phase4/pieces.py ladder --release "$release" --clusters "$clusters" \
     --frac "$FRAC" --dir "$OUT" --shards "$SHARDS" --rounds 0 --join --rung30 "${RUNG30:-cluster}" --part "$part" --phase "$phase" --shard "${SLURM_ARRAY_TASK_ID:-0}" \
+    --gpu-tasks "${FINAL_TASKS:-0}" --gpu-round "${ROUND:-0}" ${LOCAL:+--local "$LOCAL"} \
     --threads "${SLURM_CPUS_PER_TASK:-32}" --mem-gb "$(( ${SLURM_MEM_PER_NODE:-131072} / 1024 ))"
-[[ $PART != finalpost && ! ($PART == final && $phase == all) ]] || cat "$OUT/summary.json"
+[[ $PART != finalpost && ! ($PART == final && $phase == all) ]] || [[ ! -f $OUT/summary.json ]] || cat "$OUT/summary.json"  # not after a round's cover

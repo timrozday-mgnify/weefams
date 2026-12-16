@@ -24,9 +24,12 @@ The settings measured against MMseqs2 (pfam sample, docs/weefams-pieces-hpc.md):
 
   python explore/gpuclust.py IN.faa[.gz] OUT.tsv [options]     (no arguments: the self-test)
 Or in parts, across jobs (the same clusters), for inputs too large for one GPU job:
-  gpuclust.py --part prep IN DIR [--keys K]           DIR/x.npy (n x L residues), lens.npy, ids.npy; IN a FASTA or an
+  gpuclust.py --part prep IN DIR [--keys K]           DIR/x.npy (n x L residues, 3 a uint16), width.npy (L), lens.npy,
+                                                      ids.npy; IN a FASTA or an
                                                       MMseqs2 sequence DB (its keys as ids)
   for each round r (as --rounds), with the same options:
+    gpuclust.py --part cuts DIR --round r [options]: DIR/cut{r}.npy, which the edges tasks then share (optional)
+  (cuts and edges: --x X.npy reads DIR/x.npy from a copy, e.g. on node-local disk)
     gpuclust.py --part edges DIR --round r --task t --tasks T [options]   (t = 0..T-1, any GPUs): DIR/acc{r}_{t}.npy
     gpuclust.py --part cover DIR [OUT.tsv on the last round] --round r --tasks T [options]: DIR/centre{r}.npy
 IN: one sequence per line after each header (as pieces.py's chop and MMseqs2's convert2fasta write them).
@@ -157,6 +160,33 @@ REDUCE = {a: np.array([next(i for i, g in enumerate(gs) if c in g) for c in AA],
 
 LUT = np.full(256, AA.index("X"), np.uint8)
 LUT[np.frombuffer(AA.encode(), np.uint8)] = np.arange(len(AA))
+
+
+def pack(x):
+    """(n, L) residue codes (0..20) -> (n, ceil(L / 3)) uint16, three to a word (21**3 = 9261 < 2**16): 2/3 of the
+    bytes, so the full join's sequences (115 GB) take 77 GB. Padded with X."""
+    n, L = x.shape
+    y = np.full((n, 3 * -(-L // 3)), AA.index("X"), np.uint16)
+    y[:, :L] = x
+    return y[:, 0::3] * 441 + y[:, 1::3] * 21 + y[:, 2::3]
+
+
+def unpack(v, L):
+    """pack's inverse, where v is (on the device, or the host): (n, L) uint8, contiguous."""
+    m = np if xp is np else xp.get_array_module(v)
+    out = m.empty((v.shape[0], 3 * v.shape[1]), m.uint8)
+    out[:, 0::3], out[:, 1::3], out[:, 2::3] = v // 441, v // 21 % 21, v % 21
+    return m.ascontiguousarray(out[:, :L])
+
+
+def load_x(d, path=None):
+    """DIR's sequences, memory-mapped (from path: a copy of DIR/x.npy elsewhere), and the function that makes rows of
+    them residue codes: unpack for a packed x.npy (from --part prep), nothing for one of residue codes (from before)."""
+    x = np.load(path or Path(d) / "x.npy", mmap_mode="r")
+    if x.dtype == np.uint8:
+        return x, lambda v: v
+    L = int(np.load(Path(d) / "width.npy"))
+    return x, lambda v: unpack(v, L)
 
 
 def records(path, size=1 << 28):
@@ -591,6 +621,7 @@ def fscore(x, lens, mem, cen, diag, w=0, chunk=1 << 22):
 
 
 STAGE = False  # stage the sequences a range at a time even when they fit on the device (the self-test's check)
+ONDEV = False  # the sequences "on the device" (packed: gathered from there a range at a time) on the host too (the same)
 
 
 def run(x, lens, o, tasks=1):
@@ -640,7 +671,7 @@ def mix(k):
 
 
 def on_device(n, L, free, range_rows):
-    """Do n sequences of width L fit on a device with free bytes, beside a hash range's working set (its k-mers,
+    """Do n sequences of L bytes each (100 residues: 100, or 68 packed) fit on a device with free bytes, beside a hash range's working set (its k-mers,
     edges, their sorts and the scoring outputs)? The third 1/64 trial's ranges took 37-47 GB at --range-rows 5e7 (CuPy's
     pool): ~1 KB a range row, at least 16 GB."""
     return n * L < free - max(16 << 30, int(range_rows) * 1024)
@@ -652,9 +683,21 @@ def int32_ok(n):
         raise SystemExit(f"{n:,} pieces: over gpuclust's int32 piece indices (2,147,483,647); they need int64")
 
 
-def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
+def cuts(src, dl, n, o, seed, chunk=1 << 18, out=None):
+    """Each piece's m-th lowest hash in each pass (passes x n): its k-mers in the pass are those at or under it. The
+    same for every task: --part cuts writes it once, for the tasks to share (n x passes x 8 B each otherwise)."""
+    cut = np.empty((o.passes, n), np.uint64) if out is None else out
+    for p in range(o.passes):
+        for a in range(0, n, chunk):
+            h = xp.sort(hashes(src(a, a + chunk), dl[a:a + chunk], o.alph, o.k, seed + p), 1)
+            cut[p, a:a + chunk] = host(h[:, min(o.m, h.shape[1]) - 1])
+    return cut
+
+
+def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18, cut=None, unp=lambda v: v):
     """The accepted pairs (min * n + max of the round's indices, int64) of this task's share of the hash ranges, as
-    sorted host chunks. sub: the round's pieces (rows of x), None for all. x may be a memory-mapped .npy.
+    sorted host chunks. sub: the round's pieces (rows of x), None for all. x (and cut, from cuts) may be memory-mapped;
+    unp makes its rows residue codes (load_x: x may be packed).
     The k-mers are hashed once for each group of ranges whose rows fit in --host-gb, kept on the host by range; each
     range then goes to the device for its edges and scoring."""
     ln = lens if sub is None else lens[sub]
@@ -665,22 +708,21 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
     t["ranges"] = max(t["ranges"], R)
     dl = dev(ln)
     # the round's sequences on the device if they fit beside a range's working set; otherwise each range's pieces are
-    # staged to the device (one gather a piece a range). numpy: all on the host.
-    X = None
-    if xp is np and not STAGE:  # STAGE: the staged path on the host too, for the self-test
-        X = rows(0, n)
-    elif not STAGE and on_device(n, x.shape[1], xp.cuda.Device().mem_info[0], o.range_rows):
-        X = xp.empty((n, x.shape[1]), x.dtype)
+    # staged to the device (one gather a piece a range). numpy: all on the host. X: residue codes, indexed by the
+    # edges; Xd: packed, on the device, a range's pieces gathered (and unpacked) from it as from the host when staged.
+    X = Xd = None
+    if xp is np and not STAGE and not ONDEV:  # STAGE, ONDEV: those paths on the host too, for the self-test
+        X = unp(rows(0, n))
+    elif ONDEV or (not STAGE and on_device(n, x.shape[1] * x.itemsize, xp.cuda.Device().mem_info[0], o.range_rows)):
+        D = xp.empty((n, x.shape[1]), x.dtype)
         for a in range(0, n, 1 << 22):  # in pieces: no host copy of them all
-            X[a:a + (1 << 22)] = dev(rows(a, a + (1 << 22)))
-    t["sequences on device"] = max(t["sequences on device"], int(X is not None and xp is not np))
-    src = (lambda a, b: X[a:b]) if X is not None else (lambda a, b: dev(rows(a, b)))
+            D[a:a + (1 << 22)] = dev(rows(a, a + (1 << 22)))
+        X, Xd = (D, None) if x.dtype == np.uint8 else (None, D)
+    t["sequences on device"] = max(t["sequences on device"], int((X is not None or Xd is not None) and xp is not np))
+    src = (lambda a, b: X[a:b]) if X is not None else (lambda a, b: unp(Xd[a:b] if Xd is not None else dev(rows(a, b))))
     t0 = now()
-    cut = [np.empty(n, np.uint64) for _ in range(o.passes)]
-    for p in range(o.passes):  # each piece's m-th lowest hash: its k-mers in the pass are those at or under it
-        for a in range(0, n, chunk):
-            h = xp.sort(hashes(src(a, a + chunk), dl[a:a + chunk], o.alph, o.k, seed + p), 1)
-            cut[p][a:a + chunk] = host(h[:, min(o.m, h.shape[1]) - 1])
+    if cut is None:
+        cut = cuts(src, dl, n, o, seed, chunk)
     t["kmers+edges"] += now() - t0
     lo, hi = task * R // tasks, (task + 1) * R // tasks
     G = max(1, int(o.host_gb * 2**30 / (14 * o.range_rows)))  # ranges a group: 14 B a k-mer row on the host
@@ -707,7 +749,7 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18):
             else:  # this range's pieces to the device, the edges renumbered into them
                 inv = xp.unique(xp.concatenate([mem, cen]))
                 ix = host(inv)
-                xs, ls = dev(take(x, ix if sub is None else sub[ix])), dl[inv]
+                xs, ls = unp(Xd[inv] if Xd is not None else dev(take(x, ix if sub is None else sub[ix]))), dl[inv]
                 mi, ci = xp.searchsorted(inv, mem).astype(xp.int32), xp.searchsorted(inv, cen).astype(xp.int32)
             ok = xp.zeros(len(mem), bool)
             t1 = now()
@@ -779,10 +821,11 @@ def parser():
                     help="k-mers on the device at once: the hash ranges are pieces x m x passes / this (2e7 on 16 GB)")
     ap.add_argument("--keys", help="write the keys of this MMseqs2 .index (the DB the FASTA came from) for names")
     ap.add_argument("--host-gb", type=float, default=150, help="host RAM for the k-mer rows of a group of ranges")
-    ap.add_argument("--part", choices=["prep", "edges", "cover"], help="one part of a run split across jobs (below)")
+    ap.add_argument("--part", choices=["prep", "cuts", "edges", "cover"], help="one part of a run split across jobs (below)")
     ap.add_argument("--round", type=int, default=0)
     ap.add_argument("--task", type=int, default=0)
     ap.add_argument("--tasks", type=int, default=1)
+    ap.add_argument("--x", help="cuts, edges: DIR/x.npy from elsewhere (a copy on node-local disk)")
     return ap
 
 
@@ -845,6 +888,17 @@ def selftest():
     staged, t3 = run(x, lens, o, tasks=3)
     STAGE = False
     assert (staged == many).all(), (staged != many).sum()
+    # packed, staged from the host, and gathered from the "device": the same clusters
+    xq, L = pack(x), x.shape[1]
+    assert (unpack(xq, L) == x).all() and xq.dtype == np.uint16 and xq.shape[1] == -(-L // 3)
+    global ONDEV
+    for st, od in ((True, False), (False, True)):
+        STAGE, ONDEV = st, od
+        tp = defaultdict(float)
+        got = cover1(lens, pairs(xq, lens, None, o, 0, tp, unp=lambda v: unpack(v, L)), tp)
+        ref = cover1(lens, pairs(x, lens, None, o, 0, tp), tp)
+        assert (got == ref).all(), (st, od, (got != ref).sum())
+    STAGE = ONDEV = False
     # the parts, through files, from a FASTA: the same clusters and output
     import subprocess
     import sys
@@ -860,10 +914,14 @@ def selftest():
     nm, xr, lr = read(d / "in.faa", block=1000)  # records cut across blocks
     assert nm == [f"s{i}" for i in range(len(fam))] and (xr == x).all() and (lr == lens).all()
     for r in range(2):
+        if r:  # round 0's tasks make their own cut-offs, round 1's share cut1.npy: the same
+            run_("--part", "cuts", d / "w", "--round", r, *opts)
         for k in range(2):
             run_("--part", "edges", d / "w", "--round", r, "--task", k, "--tasks", 2, *opts)
         run_("--part", "cover", d / "w", *([d / "parts.tsv"] if r else []), "--round", r, "--tasks", 2, *opts)
     assert (np.load(d / "w" / "centre1.npy") == many).all()
+    po, s1 = parser().parse_args(opts), uniq(np.load(d / "w" / "centre0.npy"))  # cut1.npy: as a task makes them
+    assert (np.load(d / "w" / "cut1.npy") == cuts(lambda a, b: dev(x[s1[a:b]]), dev(lens[s1]), len(s1), po, 2)).all()
     assert (d / "all.tsv").read_text() == (d / "parts.tsv").read_text()
     assert seen([np.array([2, 5, 9])], np.array([1, 5, 9, 10])).tolist() == [False, True, True, False]
     ch = []
@@ -875,6 +933,7 @@ def selftest():
     a100, h200 = 79 << 30, 139 << 30
     assert on_device(13e6, 100, a100, 5e7) and not on_device(4.1e8, 100, a100, 5e7) and on_device(4.1e8, 100, h200, 5e7)
     assert not on_device(1.7e9, 100, h200, 5e7)  # the full join stages its sequences
+    assert on_device(1.15e9, 68, h200, 5e7) and not on_device(1.15e9, 68, a100, 5e7)  # packed: on an H200
     # host helpers: gpuhost (Rust) and numpy give the same, and as np.unique / np.union1d / fancy indexing
     r = np.random.default_rng(3)
     for k in (r.integers(0, 2**62, 100_000), r.integers(0, 50, 1000), np.zeros(0, np.int64),
@@ -902,7 +961,8 @@ def selftest():
                 ids, xd_, ld_ = read_db(db, rust=v)
                 assert (ids == np.arange(len(fam))).all() and (xd_ == x).all() and (ld_ == lens).all(), (comp, v)
         run_("--part", "prep", d / "db1", d / "wdb")
-        assert (np.load(d / "wdb" / "x.npy") == x).all() and (np.load(d / "wdb" / "ids.npy") == np.arange(len(fam))).all()
+        xw, unw = load_x(d / "wdb")
+        assert (unw(np.asarray(xw)) == x).all() and (np.load(d / "wdb" / "ids.npy") == np.arange(len(fam))).all()
     print(f"selftest ok ({'GPU' if xp is not np else 'numpy'}; host: {'gpuhost' if lib() else 'numpy'})")
 
 
@@ -954,13 +1014,20 @@ def main():
         d = Path(a.out)
         d.mkdir(parents=True, exist_ok=True)
         if Path(f"{a.inp}.dbtype").exists():
-            ids, x, lens = read_db(a.inp, out=d / "x.npy")
+            ids, x, lens = read_db(a.inp, out=d / "x8.npy")
         else:
-            names, x, lens = read(a.inp, names=not a.keys, out=d / "x.npy")
+            names, x, lens = read(a.inp, names=not a.keys, out=d / "x8.npy")
             ids = ids_of(a, names, len(lens))
         int32_ok(len(lens))  # here, on the CPU, not after the GPU queue
-        if isinstance(x, np.memmap):
-            x.flush()
+        # packed (x.npy, width.npy): the edges' random reads and the device copy 2/3 the size
+        xo = np.lib.format.open_memmap(d / "x.tmp.npy", "w+", np.uint16, (len(lens), -(-x.shape[1] // 3)))
+        for b in range(0, len(lens), 1 << 22):
+            xo[b:b + (1 << 22)] = pack(x[b:b + (1 << 22)])
+        xo.flush()
+        np.save(d / "width.npy", np.int64(x.shape[1]))
+        del xo, x
+        os.replace(d / "x.tmp.npy", d / "x.npy")
+        (d / "x8.npy").unlink()
         np.save(d / "lens.npy", lens)
         np.save(d / "ids.npy", ids)
         t["read"] = now() - t0
@@ -971,9 +1038,27 @@ def main():
         prev = np.load(d / f"centre{a.round - 1}.npy") if a.round else None
         sub = None if prev is None else uniq(prev)
         n = len(lens) if sub is None else len(sub)
+        cf = d / f"cut{a.round}.npy"
+        xm, unp = load_x(d, a.x)
+        if a.part == "cuts":
+            ln = lens if sub is None else lens[sub]
+            rows = (lambda s, e: xm[s:e]) if sub is None else (lambda s, e: take(xm, sub[s:e]))
+            tmp = d / f"cut{a.round}.tmp.npy"
+            out = np.lib.format.open_memmap(tmp, "w+", np.uint64, (a.passes, n))
+            cuts(lambda s, e: unp(dev(rows(s, e))), dev(ln), n, a, a.round * a.passes, out=out)
+            out.flush()
+            del out
+            os.replace(tmp, cf)
+            t["cuts"] = now() - t0
+            return report(f"cuts round {a.round}", n, t)
         if a.part == "edges":
-            acc = pairs(np.load(d / "x.npy", mmap_mode="r"), lens, sub, a, a.round * a.passes, t, a.task, a.tasks)
-            np.save(d / f"acc{a.round}_{a.task}.npy", uniq(np.concatenate(acc)) if acc else np.zeros(0, np.int64))
+            cut = np.load(cf, mmap_mode="r") if cf.exists() else None
+            if cut is not None and cut.shape != (a.passes, n):
+                raise SystemExit(f"{cf}: shape {cut.shape}, not ({a.passes}, {n}): from other options; delete it")
+            acc = pairs(xm, lens, sub, a, a.round * a.passes, t, a.task, a.tasks, cut=cut, unp=unp)
+            tmp = d / f"acc{a.round}_{a.task}.tmp.npy"  # whole or not at all: one-GPU jobs look for it
+            np.save(tmp, uniq(np.concatenate(acc)) if acc else np.zeros(0, np.int64))
+            os.replace(tmp, d / f"acc{a.round}_{a.task}.npy")
             return report(f"edges round {a.round} task {a.task}/{a.tasks}", n, t)
         c = cover1(lens if sub is None else lens[sub], [np.load(d / f"acc{a.round}_{k}.npy") for k in range(a.tasks)], t)
         centre = c if sub is None else sub[c][np.searchsorted(sub, prev)]

@@ -45,6 +45,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 PIECE, STEP = 100, 50
@@ -266,7 +267,8 @@ class Ladder:
     def __init__(self, a):
         self.a, self.d = a, Path(a.dir)
         self.d.mkdir(parents=True, exist_ok=True)
-        tag = f"_s{a.shard}" if a.part == "shard" else ""  # array tasks: one record each, read together by scale
+        # array tasks: one record each, read together by scale
+        tag = f"_s{a.shard}" if a.part == "shard" else f"_e{a.gpu_round}t{a.shard}" if a.phase == "edges" else ""
         self.st = self.d / f"stages{tag}.tsv"
         if not self.st.exists():
             self.st.write_text("\t".join(COLS) + "\n")
@@ -333,32 +335,79 @@ class Ladder:
 
     def gpuclust(self, where, db, out):
         """out: a clustering DB of db at 30% by gpuclust, in gpuclust's parts (its prep reads the DB itself): the hash
-        ranges split over every GPU the job has (CUDA_VISIBLE_DEVICES), one task each."""
-        py, w = [sys.executable, GPUCLUST], f"{out}.g"
+        ranges split over every GPU the job has (CUDA_VISIBLE_DEVICES), one task each; or, for the join with
+        --gpu-tasks T, over T one-GPU jobs a round (--phase edges, edges_task), each round's cover in a CPU job
+        (--phase post) after them."""
+        py, w, a = [sys.executable, GPUCLUST], Path(f"{out}.g"), self.a
         self.stage(f"gpuprep@{where}", [*py, "--part", "prep", db, w])
-        a = self.a
-        if a.phase == "pre":  # the CPU job ends here; the GPU job does the edges and covers
+        if a.phase == "pre":  # the CPU job ends here; the GPU job(s) do the edges and covers
             raise Pause
-        if a.phase == "post" and f"gpucover{G30[G30.index('--rounds') + 1] - 1}@{where}" not in self.done:
-            raise SystemExit(f"{where}: the GPU job has not finished gpuclust (no GPU here)")
-        gpus = [g for g in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if g] or [None]
-        opt = [*G30, "--cov", self.a.cov, "--tasks", len(gpus)]
-        # each task's k-mer buckets: a quarter of the job's memory between them (the rest: x.npy's page cache, the
-        # cutoffs, the cover)
-        hg = self.a.mem_gb * 0.25 / len(gpus) if self.a.mem_gb else 150
         rounds = G30[G30.index("--rounds") + 1]
+        gpus = [g for g in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if g] or [None]
+        split = a.gpu_tasks if where == "join" else 0
+        opt = [*G30, "--cov", a.cov, "--tasks", split or len(gpus)]
         for r in range(rounds):
-            self.stage(f"gpuedges{r}@{where}",
-                       [[*py, "--part", "edges", w, "--round", r, "--task", k, *opt, "--host-gb", hg]
-                        for k in range(len(gpus))],
-                       [None if g is None else {**os.environ, "CUDA_VISIBLE_DEVICES": g} for g in gpus])
-            self.stage(f"gpucover{r}@{where}", [*py, "--part", "cover", w, *([f"{out}.tsv"] if r == rounds - 1 else []),
-                                                "--round", r, *opt])
+            cover = f"gpucover{r}@{where}"
+            if split and cover not in self.done:
+                if miss := [k for k in range(split) if not (w / f"acc{r}_{k}.npy").exists()]:
+                    raise SystemExit(f"{where} round {r}: edges tasks {miss} of {split} have not finished")
+            elif not split:
+                if a.phase == "post" and cover not in self.done:
+                    raise SystemExit(f"{where}: the GPU job has not finished gpuclust (no GPU here)")
+                # each task's k-mer buckets: 0.15 of the job's memory between them. The rest must hold x.npy in the
+                # page cache: at 0.25, each task with its own cut-offs, 440G on 4 A100s re-read the full join's (then
+                # 115 GB unpacked) from scratch at ~100 MB/s (GPUs 4% busy, 7.3 h a round)
+                hg = a.mem_gb * 0.15 / len(gpus) if a.mem_gb else 150
+                names = [f"gpucuts{r}@{where}", f"gpuedges{r}@{where}"]
+                with self.local(w, names) as xo:  # the round's cut-offs once (cut{r}.npy), for the tasks to share
+                    self.stage(names[0], [*py, "--part", "cuts", w, "--round", r, *opt, *xo],
+                               [None if gpus[0] is None else {**os.environ, "CUDA_VISIBLE_DEVICES": gpus[0]}])
+                    self.stage(names[1], [[*py, "--part", "edges", w, "--round", r, "--task", k, *opt, "--host-gb", hg,
+                                           *xo] for k in range(len(gpus))],
+                               [None if g is None else {**os.environ, "CUDA_VISIBLE_DEVICES": g} for g in gpus])
+            self.stage(cover, [*py, "--part", "cover", w, *([f"{out}.tsv"] if r == rounds - 1 else []), "--round", r,
+                               *opt])
+            if split and r < rounds - 1 and any(not (w / f"acc{r + 1}_{k}.npy").exists() for k in range(split)):
+                raise Pause  # the next round's edges: one-GPU jobs
         if a.phase == "gpu" and where == "join":  # the rest of the final job needs no GPU
             raise Pause
         shutil.rmtree(w, ignore_errors=True)
         self.stage(f"tsv2db@{where}", ["mmseqs", "tsv2db", f"{out}.tsv", out, "--output-dbtype", 6])
         Path(f"{out}.tsv").unlink(missing_ok=True)
+
+    def edges_task(self):
+        """--phase edges: task --shard of --gpu-tasks, round --gpu-round, of the join's gpuclust edges, on this job's
+        GPU (one job a task: each node caches x.npy for itself). Its own cut-offs (no other task shares this host)."""
+        a, w = self.a, self.d / "join" / "clu.g"
+        r, k, name = a.gpu_round, a.shard, f"gpuedges{a.gpu_round}t{a.shard}@join"
+        if (w / f"acc{r}_{k}.npy").exists():
+            return
+        hg = a.mem_gb * 0.15 if a.mem_gb else 150
+        with self.local(w, [name]) as xo:
+            self.stage(name, [sys.executable, GPUCLUST, "--part", "edges", w, "--round", r, "--task", k, *G30,
+                              "--cov", a.cov, "--tasks", a.gpu_tasks, "--host-gb", hg, *xo])
+
+    @contextmanager
+    def local(self, w, names):
+        """["--x", a copy of w/x.npy on node-local disk (--local DIR)] while a stage in names is to run, for the edges'
+        random reads (scratch: ~100 MB/s once the page cache can't hold it); [] without --local, or no room there."""
+        src = w / "x.npy"
+        if not self.a.local or all(n in self.done for n in names):
+            yield []
+            return
+        dst = Path(self.a.local) / f"weefams_x_{os.environ.get('SLURM_JOB_ID', os.getpid())}_{self.a.shard}.npy"
+        if shutil.disk_usage(self.a.local).free < src.stat().st_size * 1.05:
+            print(f"--local {self.a.local}: no room for {src.stat().st_size / 2**30:.0f} GB; reading {src}",
+                  file=self.log, flush=True)
+            yield []
+            return
+        t = time.time()
+        try:
+            shutil.copyfile(src, dst)
+            print(f"{src} -> {dst}: {time.time() - t:.0f} s", file=self.log, flush=True)
+            yield ["--x", dst]
+        finally:
+            dst.unlink(missing_ok=True)
 
     def concat(self, where, parts, out):
         """Join databases with distinct keys into out, pairwise (each round halves the list)."""
@@ -390,6 +439,8 @@ class Ladder:
 
     def steps(self):
         a, d = self.a, self.d
+        if a.phase == "edges":
+            return self.edges_task()
         me = [sys.executable, __file__]
         com = ["--threads", a.threads, "--mem-gb", a.mem_gb]
         th = ["--threads", a.threads]
@@ -665,9 +716,14 @@ def main():
     lad.add_argument("--part", choices=["all", "chop", "shard", "final"], default="all",
                      help="all in one job, or as a SLURM pipeline: chop; then one shard per array task (--shard); then final")
     lad.add_argument("--shard", type=int, default=0)
-    lad.add_argument("--phase", choices=["all", "pre", "gpu", "post"], default="all",
+    lad.add_argument("--phase", choices=["all", "pre", "gpu", "post", "edges"], default="all",
                      help="--rung30 gpuclust, a shard or final part as CPU and GPU jobs: pre (to gpuclust's edges), "
-                          "gpu (its edges and covers; a shard to its end), post (the final job's rest)")
+                          "gpu (its edges and covers; a shard to its end), post (the final job's rest); with "
+                          "--gpu-tasks, edges (one task of one round of the join's edges) and post (each round's cover)")
+    lad.add_argument("--gpu-tasks", type=int, default=0,
+                     help="the join's gpuclust edges as this many one-GPU jobs a round (--phase edges, --shard the task)")
+    lad.add_argument("--gpu-round", type=int, default=0, help="--phase edges: the round")
+    lad.add_argument("--local", default="", help="node-local disk for a copy of gpuclust's x.npy (the edges' reads)")
     lad.add_argument("--join", action="store_true",
                      help="after the shards' 30%% rung, join their representatives across shards (13-letter Linclust at 30%%)")
     lad.add_argument("-s", default="4", help="the 30%% rung's sensitivity (--rung30 cluster)")
