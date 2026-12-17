@@ -77,6 +77,8 @@ m ≥ 3, and each is sized by its search cost.
     all their members. These are finding 1's small clusters, the bulk of m5's and m3's gain.
   - Neither kind is kept if most of its member regions are compositionally biased (entropy < 3.3 bits).
     Finding 2 showed those never improve.
+  - The same rule drops an initial profile's cluster in PROFILE_BUILD, before the search: at least half its pieces
+    biased. Their hits are composition, and the kfpfam Viterbi call accepts most of them without HMMER's null2.
 - **Stop the ladder** when a rung's newly matched proteins per CPU-hour fall below a set rate. Record that rate for
   every rung either way.
 

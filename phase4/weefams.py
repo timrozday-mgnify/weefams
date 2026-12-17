@@ -198,6 +198,12 @@ def entropy(s):
     return float(-(p * np.log2(p)).sum())
 
 
+def lowc(seqs):
+    """At least half the sequences compositionally biased (below LOWC_BITS): the provisional rule, and PROFILE_BUILD's
+    before the search."""
+    return np.mean([entropy(s) < LOWC_BITS for s in seqs]) >= 0.5
+
+
 def e_cut(lam, tau, z=Z_CUT, e=E_CUT):
     """The score at which e false positives are expected over z targets (HMMER's calibrated tail)."""
     return float(tau + np.log(z / e) / lam)
@@ -304,6 +310,9 @@ def _selftest():
     assert re > 1.0 and 0 < nf < 1, (re, nf)  # 40 columns: above ERE (hmmbuild's esigma floor on the model's total)
     h3, _, (r3, m3) = build_trim(seqs, width=40, spans=True, aln=True)
     assert len(m3) == h3.M == 40 and len(r3) == len(seqs)
+    norm = ["".join(rng.choice(list(AA), 100)) for _ in range(4)]
+    biased = ["GPP" * 33 + "G", "Q" * 60 + norm[0][:40], "".join(rng.choice(list("SG"), 100))]
+    assert lowc(biased) and lowc(biased + norm[:3]) and not lowc(biased[:2] + norm[:3]) and not lowc(norm)
     print(f"ok: cuts {t1:.2f} / {t2:.2f}, kmv {est:,.0f} of {len(p):,}, M {hmm.M}, scores {sc.round(1)}; "
           f"loo bits family {fam:.2f} shuffled {rand:.2f} biased {bias:.2f}, js {same:.2f} / {diff:.2f}, "
           f"re {re:.2f} neff {nf:.2f}")

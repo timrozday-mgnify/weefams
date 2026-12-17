@@ -1281,12 +1281,17 @@ def profile_build(a):
         for k, name, seq in pickle.load(open(f, "rb")):
             by[k].append((name, seq))
     jobs = [(a.prefix + reps[k], [s for _, s in sorted(v)]) for k, v in sorted(by.items()) if len(v) >= a.min_members]
+    n = len(jobs)
+    # compositionally biased clusters, before the search (WBUILD's rule for provisionals): their hits are composition,
+    # the Viterbi call takes most of them without null2, and WBUILD rejects them only after SEARCH, VTREE and the builds
+    jobs = [j for j in jobs if not wf.lowc(j[1])]
     with ProcessPoolExecutor(PROCS, mp_context=mp.get_context("fork")) as pool:
         hmms = list(pool.map(_profile, jobs))
     with open(d / f"profiles_b{a.batch}.hmm", "wb") as f:
         for h in hmms:
             h.write(f)
-    print(f"profile-build b{a.batch}: {len(hmms):,} profiles ({len(by) - len(jobs):,} clusters short of members)")
+    print(f"profile-build b{a.batch}: {len(hmms):,} profiles ({len(by) - n:,} clusters short of members, "
+          f"{n - len(jobs):,} compositionally biased)")
 
 
 def csv_rows(path):
