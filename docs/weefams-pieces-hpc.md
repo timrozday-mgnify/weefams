@@ -55,7 +55,11 @@ with the peak under 1 TB at full scale. In order, the job:
    representatives) whose `hash(protein_id)` < f, and writes the pieces as `SHARDS` gzip FASTA files, by
    `hash(protein_id * 2 + 1)`.
 2. **Per shard,** one at a time:
-   - createdb (`--compressed 1`, ids offset so the shards' keys don't clash);
+   - createdb (`--compressed 1`). Keys are global (shard k's from its first piece's number), but MMseqs2 20 keeps keys
+     as 32-bit (4294967306 reads as 10). With `RUNG30=gpuclust` each shard's DBs keep their own keys (0..n-1) and
+     `level` and the join add the shard's offset: full scale (4.49e9 pieces) runs past 2³², and full30's shard 7
+     wrapped onto shard 0. The MMseqs2 join and the rounds put global keys in their DBs, so they need fewer than 2³²
+     pieces;
    - Linclust at 50%, then its consensus representatives (align, result2profile, profile2consensus);
    - the shard's pieces DB is deleted, keeping its headers;
    - `cluster` at 30% (`-s 4`) over the consensus.
@@ -430,6 +434,26 @@ CPU s for gpuclust is one thread of numpy on the Mac:
 The two gpuclust settings to use (in the script's docstring), both with `--adj 3 --rounds 2`:
 - 50%: `--id 0.5 -k 6 -m 40`;
 - 30%: `--id 0.3 --alph 13 -k 7 -m 50 --passes 2 --band 8 --gmin 50`.
+- pieces30 adds `--comp` (2026-12-17, not measured against MMseqs2): the identity a pair needs rises with its chance
+  identity, Σ p·q over the two pieces' compositions, keeping --id's excess over chance at background composition
+  (0.0585). Identity alone joined unrelated charged pieces (full30's c9: 36% Asp+Glu+Lys). On 3,000 random pieces of
+  that composition it cut false merges from 24 to 9; background-composition pieces (0 either way) and the spot
+  check's coherent clusters were unchanged. Per pair at 30%: unrelated Glu/Lys/Asp/Asn-rich pieces pass 1.5% (45%
+  on identity alone); families at 25-30% identity lose at most 2 points. Its cost: it re-checks only the pairs that
+  pass --id (a 20-count composition per piece involved), so no extra alignments; under 0.1 s of a 31 s run of 66,000
+  pieces. It doesn't stop very biased sets: their pairs are so many that even 1.5% links most of them (5,412 of 6,000
+  random EKDN-rich pieces still merged, the largest cluster 40 rather than 182).
+- pieces30 also masks (`--mask 2.2`, in prep; 2026-12-17, not yet run on a GPU): residues in 12-residue windows below
+  2.2 bits of entropy (SEG's cut-off) keep their letters and score as usual, but a pair's identity is the lower of
+  that over all columns and over the columns where neither residue is masked. Matching low-complexity stretches can
+  lower it, never raise it. On the 66,000 labelled pieces, with `--comp`: 2,153 of 6,000 EKDN-rich pieces merged
+  (5,881 on identity alone), the largest such cluster 7 (182); families split no more than with identity alone
+  (+98 of 22,696 extra splits), and the spot clusters kept their size (ABC 52 of 57, glycine repeats 114 of 117),
+  except a REC cluster (37 → 20, not looked into). Cost on the CPU: 39 → 59 s (the alignments count unmasked columns
+  too, and more pairs reach the banded step); the mask itself ~15 s a million pieces a thread. Tried and dropped:
+  masked residues as X (charged merges 4, but ABC 30, glycine repeats 52: X changes the alignments), and
+  `--mask-kmers` (no k-mers from masked residues: 2.5× faster, but the same family losses, those families being
+  found through their low-complexity stretches).
 
 **What made the difference:**
 - **Seeding:**

@@ -13,7 +13,9 @@ ladder, in D:
    protein's end; a shorter protein is one piece), named MGYP<12 digits>_<start>, written as one gzip FASTA per
    protein-hash shard. Hash fractions are nested: a fraction holds every smaller one, at the full data's density over
    that fraction.
-2. Per shard, one after another (each shard's MMseqs2 keys start where the last one's ended, so keys are global):
+2. Per shard, one after another (keys are global: shard k's from its first piece's number, offs[k]. MMseqs2's keys are
+   32-bit, so with --rung30 gpuclust its DBs keep each shard's own (0..n-1) and level and the join add offs[k]; the
+   MMseqs2 join and rounds need global keys in the DBs, so all pieces below 2**32):
    createdb (compressed), linclust at 50%, consensus representatives (align, result2profile, profile2consensus), then
    cluster at 30% (-s 4) of those, and its consensus. The shard's pieces DB, profiles and temporary files are deleted
    as soon as they are used: a shard's peak is 1/shards of the whole.
@@ -56,7 +58,10 @@ SHARD = "hash(protein_id * 2 + 1) % {n}"  # independent of the fraction's hash(p
 L13 = ["--alph-size", "aa:13,nucl:5", "-k", 7, "--kmer-per-seq", 50]
 # --rung30 gpuclust: explore/gpuclust.py at 30% (on the GPU if the node has one; docs/weefams-pieces-hpc.md)
 GPUCLUST = Path(__file__).resolve().parents[1] / "explore" / "gpuclust.py"
-G30 = ["--id", 0.3, "--alph", 13, "-k", 7, "-m", 50, "--adj", 3, "--passes", 2, "--rounds", 2, "--band", 8, "--gmin", 50]
+# --comp: the identity a pair needs rises with its chance identity (full30's charged, composition-joined clusters)
+# --mask (prep's): low-entropy stretches can lower a pair's identity, never raise it above the rest of its alignment's
+MASK30 = ["--mask", 2.2]
+G30 = ["--id", 0.3, "--alph", 13, "-k", 7, "-m", 50, "--adj", 3, "--passes", 2, "--rounds", 2, "--band", 8, "--gmin", 50, "--comp"]
 
 
 def du(d):
@@ -148,10 +153,12 @@ def rekey(a):
 
 
 def level(a):
-    """A clustering DB as (rep, member) keys, applied to the owner table (piece -> current cluster), or starting it."""
+    """A clustering DB as (rep, member) keys (plus --off), applied to the owner table (piece -> current cluster), or
+    starting it."""
     d = Path(a.dir)
     con = connect(d, a.threads, a.mem_gb)
-    rd = f"read_csv('{a.tsv}', delim='\t', header=false, columns={{'r': 'BIGINT', 'm': 'BIGINT'}})"
+    rd = (f"(SELECT r + {a.off} AS r, m + {a.off} AS m FROM read_csv('{a.tsv}', delim='\t', header=false, "
+          f"columns={{'r': 'BIGINT', 'm': 'BIGINT'}}))")  # a shard's own keys (--off: its first global key)
     n, k = con.execute(f"SELECT count(*), count(DISTINCT r) FROM {rd}").fetchone()
     out = Path(a.out)
     if a.owner:  # pieces of a.owner move on to their cluster's representative here
@@ -351,7 +358,7 @@ class Ladder:
         --gpu-tasks T, over T one-GPU jobs a round (--phase edges, edges_task), each round's cover in a CPU job
         (--phase post) after them."""
         py, w, a = [sys.executable, GPUCLUST], Path(f"{out}.g"), self.a
-        self.stage(f"gpuprep@{where}", [*py, "--part", "prep", db, w])
+        self.stage(f"gpuprep@{where}", [*py, "--part", "prep", db, w, *MASK30])
         if a.phase == "pre":  # the CPU job ends here; the GPU job(s) do the edges and covers
             raise Pause
         rounds = G30[G30.index("--rounds") + 1]
@@ -468,6 +475,12 @@ class Ladder:
         if a.part == "chop":
             return
         offs = json.loads((d / "shards.json").read_text())
+        # MMseqs2 20's keys are 32-bit (4294967306 reads as 10): past 2**32 a shard's keys wrap onto shard 0's. So
+        # with gpuclust (no MMseqs2 DB over shards) each shard's DBs keep their own keys and level adds offs[k]
+        own = a.rung30 == "gpuclust"
+        if not own and offs[-1] > 2**32:
+            raise SystemExit(f"{offs[-1]:,} pieces: the MMseqs2 join and rounds need global keys below 2**32 in "
+                             f"their DBs; use --rung30 gpuclust")
 
         # rungs 0 and 1, shard by shard (or one shard, an array task); keys from offs[k]
         for k in range(a.shards) if a.part == "all" else [a.shard] if a.part == "shard" else []:
@@ -484,14 +497,17 @@ class Ladder:
                 if got != offs[k + 1] - offs[k]:
                     raise SystemExit(f"shard {k}: {got} pieces in in0, chop counted {offs[k + 1] - offs[k]}")
                 shutil.rmtree(d / "fasta" / f"shard={k}", ignore_errors=True)
-            if f"linclust@s{k}" not in self.done:  # in0's keys from offs[k] (before linclust: it removes nothing)
+            if own and f"rekey@s{k}" in self.done:
+                raise SystemExit(f"shard {k}: in0 has global keys (an older pieces.py); start again in a new --dir")
+            if not own and f"linclust@s{k}" not in self.done:  # in0's keys from offs[k] (before linclust)
                 self.stage(f"rekey@s{k}", [*me, "rekey", "--db", s / "in0", "--off", offs[k], *com])
+            off = ["--off", offs[k] if own else 0]
             self.stage(f"linclust@s{k}", [*mm, "linclust", s / "in0", s / "clu0", s / "tmp", "--min-seq-id", 0.5,
                                           *cov, "--compressed", 1, *th, *mem])
             self.rm(s / "tmp")
             self.stage(f"levels@s{k}r0", [*mm, "prefixid", s / "clu0", s / "r0.tsv", "--tsv", 1, *th])
             self.stage(f"owner@s{k}r0", [*me, "level", "--dir", d, "--tsv", s / "r0.tsv", "--out",
-                                         d / f"owner_s{k}.parquet", "--name", f"linclust50@s{k}", *com])
+                                         d / f"owner_s{k}.parquet", "--name", f"linclust50@s{k}", *off, *com])
             self.consensus(f"s{k}r0", s / "in0", s / "clu0", s / "cons0")
             self.rm(s / "clu0")
             for f in s.glob("in0*"):  # the pieces themselves; their headers and lookup stay (names)
@@ -508,7 +524,7 @@ class Ladder:
                 self.stage(f"levels@s{k}r1", [*mm, "prefixid", s / "clu1", r1, "--tsv", 1, *th])
             self.stage(f"owner@s{k}r1", [*me, "level", "--dir", d, "--tsv", r1, "--owner",
                                          d / f"owner_s{k}.parquet", "--out", d / f"owner_s{k}.parquet.1",
-                                         "--name", f"cluster30@s{k}", *com])
+                                         "--name", f"cluster30@s{k}", *off, *com])
             if (d / f"owner_s{k}.parquet.1").exists():
                 os.replace(d / f"owner_s{k}.parquet.1", d / f"owner_s{k}.parquet")
         if a.part == "shard":
@@ -521,8 +537,9 @@ class Ladder:
         if a.join:  # across shards: the 30% representatives, Linclust at 30% on a 13-letter alphabet (linear)
             j = d / "join"
             j.mkdir(exist_ok=True)
-            if a.rung30 == "gpuclust":  # gpuclust reads each shard's representatives from its cons0 itself
-                (j / "in.dbs.tsv").write_text("".join(f"{d / f's{k}' / 'cons0'}\t{d / f's{k}' / 'reps.npy'}\n"
+            if a.rung30 == "gpuclust":  # gpuclust reads each shard's representatives from its cons0 itself, and
+                # adds the shard's offset to their keys: the join's TSV has global keys
+                (j / "in.dbs.tsv").write_text("".join(f"{d / f's{k}' / 'cons0'}\t{d / f's{k}' / 'reps.npy'}\t{offs[k]}\n"
                                                       for k in live))
                 jt = self.gpuclust("join", j / "in.dbs.tsv", j / "clu")
             elif not (j / "reps.dbtype").exists():
@@ -699,6 +716,18 @@ def selftest():
     got = duckdb.sql(f"SELECT {REKEY.format(off=2_200_000_000, base=2_200_000_000)} FROM (VALUES ({wrap}::UBIGINT), "
                      f"({wrap + 5}::UBIGINT), (2200000007::UBIGINT)) t(k)").fetchall()
     assert [g[0] for g in got] == [2_200_000_000, 2_200_000_005, 2_200_000_007], got
+    # level --off: a shard's own keys move to global ones past 2**32 (shard 7 of full30), at both of its levels
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        o, big = Path(t), 2**32 + 5
+        (o / "r0.tsv").write_text("0\t0\n0\t1\n2\t2\n")
+        level(argparse.Namespace(dir=t, tsv=o / "r0.tsv", owner=None, out=o / "own.parquet", name="r0", off=big,
+                                 threads=1, mem_gb=0))
+        (o / "r1.tsv").write_text("2\t2\n2\t0\n")
+        level(argparse.Namespace(dir=t, tsv=o / "r1.tsv", owner=o / "own.parquet", out=o / "own1.parquet", name="r1",
+                                 off=big, threads=1, mem_gb=0))
+        got = duckdb.sql(f"SELECT piece, c FROM '{o / 'own1.parquet'}' ORDER BY piece").fetchall()
+        assert got == [(big, big + 2), (big + 1, big + 2), (big + 2, big + 2)], got
     cand = np.array([[-1, -1], [0, -1], [1, -1], [2, 0], [-1, -1]])
     assert cover(cand).tolist() == [0, 0, 2, 0, 4], cover(cand)
     print("pieces selftest ok")
@@ -757,6 +786,7 @@ def main():
         p[n].add_argument("--out", required=True)
     p["level"].add_argument("--owner")
     p["level"].add_argument("--name", required=True)
+    p["level"].add_argument("--off", type=int, default=0, help="added to the TSV's keys (a shard's first global key)")
     p["plan"].add_argument("--owner", required=True)
     p["plan"].add_argument("--sources", required=True)
     p["rekey"].add_argument("--db", required=True)

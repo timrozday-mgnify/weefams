@@ -6,7 +6,13 @@
    gets an edge to it, and to the next --adj members (as MMseqs2's --num-adjacency), on the shared k-mer's diagonal.
 3. Score every edge ungapped on that diagonal (BLOSUM62): it passes if its best local segment, or the whole overlap,
    has identity >= --id and covers >= --cov of both pieces. With --band, the edges that fail but score >= --gmin
-   ungapped get a local alignment with affine gaps in a band of +-band around the diagonal.
+   ungapped get a local alignment with affine gaps in a band of +-band around the diagonal. With --mask (prep, once a
+   sequence), residues in low-entropy windows carry a mask bit (32 in their code): they align and score as usual, but
+   a pair's identity is the lower of its identity over all columns and over the columns where neither residue is
+   masked, so matching low-complexity stretches can lower a pair's identity but never raise it above the rest of its
+   alignment's (--mask-kmers: they seed no k-mers either). With --comp the identity a
+   pair needs rises with its chance identity (sum over residues of p_a q_a, the two pieces' compositions): --id is
+   for pieces of background composition (C0), and the excess over chance it stands for is asked of every pair.
 4. Greedy cover: nodes ranked by degree; a node is a centre unless a better-ranked centre is its neighbour; each
    other node joins its best-ranked centre neighbour. --rounds 2 clusters the centres again with new seeds (as
    Linclust's second k-mer pass over its representatives) and composes the two.
@@ -163,21 +169,69 @@ LUT = np.full(256, AA.index("X"), np.uint8)
 LUT[np.frombuffer(AA.encode(), np.uint8)] = np.arange(len(AA))
 
 
-def pack(x):
+MASK = 32  # a residue code's mask bit (codes 0..20: the residue is code & 31)
+
+
+def mask(x, lens, t, w=12, chunk=1 << 14, threads=4):
+    """SEG-like, in place: residues under any w-window of entropy < t bits (of its residues, X left out) get the mask
+    bit (32). Once a sequence, in prep. Threads over chunks (numpy releases the GIL in part: 4 threads ~2.8x, more no
+    faster). ponytail: ~15 s a million pieces a thread (1.7 h for full30's join at 4); in gpuhost (Rust) if prep's
+    mask timer dominates."""
+    from concurrent.futures import ThreadPoolExecutor
+    eye = np.eye(21, dtype=np.int16)
+
+    def one(a):
+        xc, lc = np.asarray(x[a:a + chunk]), lens[a:a + chunk]
+        n, L = xc.shape
+        if L < w:
+            return 0
+        cs = np.zeros((n, L + 1, 21), np.int16)
+        cs[:, 1:] = np.cumsum(eye[xc], 1)
+        c = (cs[:, w:, :20] - cs[:, :-w, :20]).astype(np.float32)
+        tot = c.sum(2)
+        p = c / np.maximum(tot, 1)[..., None]
+        ent = -(p * np.log2(np.where(p > 0, p, 1))).sum(2)
+        low = (ent < t) & (tot >= w - 2) & (np.arange(L - w + 1)[None] + w <= lc[:, None])
+        d = np.zeros((n, L + 1), np.int16)
+        i, j = np.nonzero(low)
+        np.add.at(d, (i, j), 1)
+        np.add.at(d, (i, j + w), -1)
+        m = np.cumsum(d[:, :L], 1) > 0
+        xc[m] |= MASK
+        x[a:a + chunk] = xc
+        return int(m.sum())
+
+    with ThreadPoolExecutor(threads or os.cpu_count()) as pool:
+        return sum(pool.map(one, range(0, len(lens), chunk)))
+
+
+def pack(x, masked=False):
     """(n, L) residue codes (0..20) -> (n, ceil(L / 3)) uint16, three to a word (21**3 = 9261 < 2**16): 2/3 of the
-    bytes, so the full join's sequences (115 GB) take 77 GB. Padded with X."""
+    bytes, so the full join's sequences (115 GB) take 77 GB. Padded with X. masked: the mask bits after them,
+    ceil(L / 16) words (+21% at L 100)."""
     n, L = x.shape
     y = np.full((n, 3 * -(-L // 3)), AA.index("X"), np.uint16)
-    y[:, :L] = x
-    return y[:, 0::3] * 441 + y[:, 1::3] * 21 + y[:, 2::3]
+    y[:, :L] = x & 31
+    r = y[:, 0::3] * 441 + y[:, 1::3] * 21 + y[:, 2::3]
+    if not masked:
+        return r
+    b = np.zeros((n, 16 * -(-L // 16)), np.uint8)
+    b[:, :L] = x >> 5
+    return np.concatenate([r, np.packbits(b, axis=1, bitorder="little").view(np.uint16)], 1)
 
 
 def unpack(v, L):
     """pack's inverse, where v is (on the device, or the host): (n, L) uint8, contiguous."""
     m = np if xp is np else xp.get_array_module(v)
-    out = m.empty((v.shape[0], 3 * v.shape[1]), m.uint8)
-    out[:, 0::3], out[:, 1::3], out[:, 2::3] = v // 441, v // 21 % 21, v % 21
-    return m.ascontiguousarray(out[:, :L])
+    W = -(-L // 3)
+    r = v[:, :W]
+    out = m.empty((v.shape[0], 3 * W), m.uint8)
+    out[:, 0::3], out[:, 1::3], out[:, 2::3] = r // 441, r // 21 % 21, r % 21
+    out = out[:, :L]
+    if v.shape[1] > W:  # the mask bits
+        bits = (v[:, W:, None].astype(m.uint32) >> m.arange(16, dtype=m.uint32)) & 1
+        out |= (bits.reshape(v.shape[0], -1)[:, :L] << 5).astype(m.uint8)
+    return m.ascontiguousarray(out)
 
 
 def load_x(d, path=None):
@@ -285,22 +339,23 @@ def db_fill(db, h, offs, ln, x, lens):
 
 
 def read_dbs(manifest, out=None):
-    """A .dbs.tsv (lines DB<TAB>KEYS.npy) -> (keys, x, lens) as read_db of the DBs' concatenation, each DB's entries
-    whose keys are in its KEYS.npy only (e.g. a shard's 30% representatives from its cons0), in index order: no
-    createsubdb or concatdbs copies. gpuhost only."""
+    """A .dbs.tsv (lines DB<TAB>KEYS.npy[<TAB>OFFSET]) -> (keys, x, lens) as read_db of the DBs' concatenation, each
+    DB's entries whose keys are in its KEYS.npy only (e.g. a shard's 30% representatives from its cons0), in index
+    order, OFFSET added to their keys (a shard's own keys to global ones: MMseqs2's are 32-bit): no createsubdb or
+    concatdbs copies. gpuhost only."""
     from numpy.lib.format import open_memmap
     h = lib()
     if not h:
         raise SystemExit("gpuclust: a .dbs.tsv input needs gpuhost (gpuhost/, as in the image)")
     parts = []
     for ln_ in Path(manifest).read_text().splitlines():
-        db, sub = ln_.split("\t")
+        db, sub, *off = ln_.split("\t")
         keys, offs, ln = db_index(db, h)
         want = np.unique(np.load(sub).astype(np.int64))
         keep = seen([want], keys)
         if keep.sum() != len(want):
             raise SystemExit(f"{db}: {len(want) - keep.sum():,} of {sub}'s keys are not in it")
-        parts.append((db, keys[keep], offs[keep], ln[keep]))
+        parts.append((db, keys[keep] + int(off[0] if off else 0), offs[keep], ln[keep]))
     n = sum(len(p[1]) for p in parts)
     w = max([max(int(p[3].max()) - 2, 1) for p in parts if len(p[1])] or [1])
     x = open_memmap(out, "w+", np.uint8, (n, w)) if out else np.empty((n, w), np.uint8)
@@ -311,9 +366,10 @@ def read_dbs(manifest, out=None):
     return np.concatenate([p[1] for p in parts]), x, lens
 
 
-def hashes(xc, lc, alph, k, seed):
-    """The k-mer hashes of a chunk (on the device): (rows, positions) uint64, MAXH past the end."""
-    r = dev(REDUCE[alph])[xc]
+def hashes(xc, lc, alph, k, seed, mk=False):
+    """The k-mer hashes of a chunk (on the device): (rows, positions) uint64, MAXH past the end (and with mk, over a
+    masked residue)."""
+    r = dev(REDUCE[alph])[xc & 31]
     n, L = xc.shape
     w = max(L - k + 1, 1)
     code = xp.zeros((n, w), xp.int64)
@@ -322,6 +378,9 @@ def hashes(xc, lc, alph, k, seed):
     h = (code.astype(xp.uint64) ^ xp.uint64(seed * 0x9E3779B97F4A7C15 & (2**64 - 1))) * xp.uint64(0xBF58476D1CE4E5B9)
     h ^= h >> xp.uint64(31)
     h[xp.arange(w)[None, :] > (lc[:, None] - k)] = MAXH
+    if mk:
+        nm = xp.concatenate([xp.zeros((n, 1), xp.int32), xp.cumsum(xc >= MASK, 1, dtype=xp.int32)], 1)
+        h[(nm[:, k:k + w] - nm[:, :w]) > 0] = MAXH
     return h
 
 
@@ -372,11 +431,11 @@ def gather(x, lens, idx):
 
 
 def score(x, lens, mem, cen, diag, chunk=1 << 20):
-    """On each diagonal: the best ungapped local segment's (length, identities), the whole overlap's, and the
-    segment's score."""
+    """On each diagonal: the best ungapped local segment's (length, identities), the whole overlap's, the segment's
+    score, then the segment's and the overlap's (columns, identities) where neither residue is masked."""
     s62 = dev(np.array([[int(v) for v in r.split()] for r in B62.splitlines()], np.int16))
     L = x.shape[1]
-    out = [xp.empty(len(mem), xp.int32) for _ in range(5)]
+    out = [xp.empty(len(mem), xp.int32) for _ in range(9)]
     i = xp.arange(L)[None, :]
     for a in range(0, len(mem), chunk):
         (xm, lm), (xc, lc), d = gather(x, lens, mem[a:a + chunk]), gather(x, lens, cen[a:a + chunk]), diag[a:a + chunk, None]
@@ -384,9 +443,14 @@ def score(x, lens, mem, cen, diag, chunk=1 << 20):
         j = i + d
         ok = (i < lm[:, None]) & (j >= 0) & (j < lc[:, None])
         xc = xp.take_along_axis(xc, xp.clip(j, 0, L - 1), 1)
+        um = (xm < MASK) & (xc < MASK)  # neither masked
+        xm, xc = xm & 31, xc & 31
         s = xp.ascontiguousarray(xp.where(ok, s62[xm, xc], -100).astype(xp.int32).T)  # column t contiguous: s[t]
-        idn = xp.cumsum(ok & (xm == xc), 1, dtype=xp.int32)
-        idn = xp.concatenate([xp.zeros((n, 1), xp.int32), idn], 1)
+        z = xp.zeros((n, 1), xp.int32)
+        same = ok & (xm == xc) & (xm < 20)  # X (unknown) never identical
+        idn = xp.concatenate([z, xp.cumsum(same, 1, dtype=xp.int32)], 1)
+        uid = xp.concatenate([z, xp.cumsum(same & um, 1, dtype=xp.int32)], 1)
+        ucl = xp.concatenate([z, xp.cumsum(ok & um, 1, dtype=xp.int32)], 1)
         cur, st = xp.zeros(n, xp.int32), xp.zeros(n, xp.int32)
         best, bs, be = cur.copy(), st.copy(), st.copy()
         for t in range(L):  # Kadane along the diagonal, all edges at once
@@ -399,16 +463,20 @@ def score(x, lens, mem, cen, diag, chunk=1 << 20):
         out[0][a:a + n] = be - bs
         out[1][a:a + n] = idn[xp.arange(n), be] - idn[xp.arange(n), bs]
         out[2][a:a + n], out[3][a:a + n], out[4][a:a + n] = ok.sum(1), idn[:, -1], best
+        r = xp.arange(n)
+        out[5][a:a + n], out[6][a:a + n] = ucl[r, be] - ucl[r, bs], uid[r, be] - uid[r, bs]
+        out[7][a:a + n], out[8][a:a + n] = ucl[:, -1], uid[:, -1]
     return out
 
 
 def banded(x, lens, mem, cen, diag, w, go=11, ge=1, chunk=1 << 16 if xp is np else 1 << 20):
     """Local alignment with affine gaps (BLAST's 11 + 1 per residue) in a band of +-w around each diagonal, all pairs
-    in step. Returns the best cell's (member span, centre span, identities, columns).
+    in step. Returns the best cell's (member span, centre span, identities, columns, and the identities and columns
+    where neither residue is masked: a gap column counts there).
     ponytail: some 40 small kernels per cell column on a GPU; one fused kernel (cupy.RawKernel) if launches dominate."""
     s62 = dev(np.array([[int(v) for v in r.split()] for r in B62.splitlines()], np.int32))
     L, B, NEG = x.shape[1], 2 * w + 1, -(1 << 20)
-    out = [xp.empty(len(mem), xp.int32) for _ in range(4)]
+    out = [xp.empty(len(mem), xp.int32) for _ in range(6)]
     band = xp.arange(-w, w + 1)[None, :]
     for a in range(0, len(mem), chunk):
         (xm, lm), (xc, lc), d = gather(x, lens, mem[a:a + chunk]), gather(x, lens, cen[a:a + chunk]), diag[a:a + chunk, None]
@@ -416,8 +484,8 @@ def banded(x, lens, mem, cen, diag, w, go=11, ge=1, chunk=1 << 16 if xp is np el
         lm, lc = lm[:, None], lc[:, None]
         rows = xp.arange(n)[:, None]
         Hp, Fp = xp.zeros((n, B), xp.int32), xp.full((n, B), NEG, xp.int32)
-        Tp, TFp = xp.zeros((4, n, B), xp.int32), xp.zeros((4, n, B), xp.int32)  # start i, start j, identities, columns
-        best, bt = xp.zeros(n, xp.int32), xp.zeros((4, n), xp.int32)
+        Tp, TFp = xp.zeros((6, n, B), xp.int32), xp.zeros((6, n, B), xp.int32)  # start i, j; identities, columns; unmasked
+        best, bt = xp.zeros(n, xp.int32), xp.zeros((6, n), xp.int32)
         bi, bj = xp.zeros(n, xp.int32), xp.zeros(n, xp.int32)
         for i in range(L):
             j = i + d + band
@@ -426,26 +494,32 @@ def banded(x, lens, mem, cen, diag, w, go=11, ge=1, chunk=1 << 16 if xp is np el
             # from above (row i-1, band b+1): a gap in the centre
             Hu = xp.concatenate([Hp[:, 1:], xp.full((n, 1), NEG, xp.int32)], 1)
             Fu = xp.concatenate([Fp[:, 1:], xp.full((n, 1), NEG, xp.int32)], 1)
-            Tu = xp.concatenate([Tp[:, :, 1:], xp.zeros((4, n, 1), xp.int32)], 2)
-            TFu = xp.concatenate([TFp[:, :, 1:], xp.zeros((4, n, 1), xp.int32)], 2)
+            Tu = xp.concatenate([Tp[:, :, 1:], xp.zeros((6, n, 1), xp.int32)], 2)
+            TFu = xp.concatenate([TFp[:, :, 1:], xp.zeros((6, n, 1), xp.int32)], 2)
             op = Hu - go - ge >= Fu - ge
             F = xp.where(ok, xp.maximum(Hu - go - ge, Fu - ge), NEG)
             TF = xp.where(op[None], Tu, TFu)
             TF[3] += 1
+            TF[5] += 1
             # diagonal (row i-1, same band), or a fresh start here
             fresh = Hp <= 0
-            same = (xm[:, i][:, None] == xcj).astype(xp.int32)
-            D = xp.where(fresh, 0, Hp) + s62[xm[:, i][:, None], xcj]
+            pm = xm[:, i][:, None]
+            um = ((pm < MASK) & (xcj < MASK)).astype(xp.int32)
+            pr, cr = pm & 31, xcj & 31
+            same = ((pr == cr) & (pr < 20)).astype(xp.int32)  # X (unknown) never identical
+            D = xp.where(fresh, 0, Hp) + s62[pr, cr]
             TD = xp.stack([xp.where(fresh, i, Tp[0]), xp.where(fresh, j, Tp[1]),
-                           xp.where(fresh, 0, Tp[2]) + same, xp.where(fresh, 0, Tp[3]) + 1])
-            H, T = xp.zeros((n, B), xp.int32), xp.zeros((4, n, B), xp.int32)
-            e, te = xp.full(n, NEG, xp.int32), xp.zeros((4, n), xp.int32)
+                           xp.where(fresh, 0, Tp[2]) + same, xp.where(fresh, 0, Tp[3]) + 1,
+                           xp.where(fresh, 0, Tp[4]) + same * um, xp.where(fresh, 0, Tp[5]) + um])
+            H, T = xp.zeros((n, B), xp.int32), xp.zeros((6, n, B), xp.int32)
+            e, te = xp.full(n, NEG, xp.int32), xp.zeros((6, n), xp.int32)
             for b in range(B):  # along the row: a gap in the member
                 if b:
                     oe = H[:, b - 1] - go - ge >= e - ge
                     e = xp.maximum(H[:, b - 1] - go - ge, e - ge)
                     te = xp.where(oe[None], T[:, :, b - 1], te)
                     te[3] += 1
+                    te[5] += 1
                     e = xp.where(ok[:, b], e, NEG)
                 h = xp.maximum(xp.maximum(D[:, b], F[:, b]), e)
                 t = xp.where((h == D[:, b])[None], TD[:, :, b], xp.where((h == F[:, b])[None], TF[:, :, b], te))
@@ -459,6 +533,7 @@ def banded(x, lens, mem, cen, diag, w, go=11, ge=1, chunk=1 << 16 if xp is np el
             Hp, Fp, Tp, TFp = H, F, T, TF
         out[0][a:a + n], out[1][a:a + n] = bi - bt[0] + 1, bj - bt[1] + 1
         out[2][a:a + n], out[3][a:a + n] = bt[2], bt[3]
+        out[4][a:a + n], out[5][a:a + n] = bt[4], bt[5]
     return out
 
 
@@ -480,7 +555,7 @@ def cover(n, u, v, rank):
     u, v = u[keep], v[keep]
     o = np.lexsort([rank[v], u])
     u, v = u[o], v[o]
-    f = np.concatenate([np.ones(1, bool), u[1:] != u[:-1]])
+    f = np.concatenate([np.ones(1, bool), u[1:] != u[:-1]])[:len(u)]  # no edges: no pair (every node its own)
     centre = np.arange(n)
     centre[u[f]] = np.where(state[u[f]] != 1, v[f], u[f])
     return centre
@@ -528,6 +603,7 @@ KSRC = r"""
 #endif
 #define NEG (-(1 << 20))
 #define MAXB 33
+#define NT 6  /* traceback: start i, start j, identities, columns, and both where neither residue is masked */
 #define ARGS const unsigned char *xm, const int *im, const unsigned char *xc, const int *ic, const int *lm, \
     const int *lc, const int *dg, const int *s62, int L, int n, int w, int *out
 typedef unsigned long long u64;
@@ -549,67 +625,73 @@ KERNEL void ungapped(ARGS) {  /* Kadane on the diagonal: out = segment length, i
     EACH(n) {
         const unsigned char *p = xm + (long long)im[k] * L, *q = xc + (long long)ic[k] * L;
         int d = dg[k], t0 = mx(0, -d), t1 = mn(lm[k], lc[k] - d), cur = 0, st = t0, idst = 0, best = 0, bs = 0, be = 0;
-        int sid = 0, idn = 0;
+        int sid = 0, idn = 0, uid = 0, ucl = 0, ust = 0, ucst = 0, suid = 0, sucl = 0;
         u64 pa = ~0ULL, pw = 0, qa = ~0ULL, qw = 0;
         for (int t = t0; t < t1; t++) {
-            int a = at(p, t, &pa, &pw), c = at(q, t + d, &qa, &qw);
-            idn += a == c;
+            int a = at(p, t, &pa, &pw), c = at(q, t + d, &qa, &qw), um = a < 32 && c < 32;  /* neither masked */
+            a &= 31; c &= 31;
+            int same = a == c && a < 20;  /* X (unknown) never identical */
+            idn += same; uid += same && um; ucl += um;
             cur += S[a * 21 + c];
-            if (cur <= 0) { cur = 0; st = t + 1; idst = idn; }
-            if (cur > best) { best = cur; bs = st; be = t + 1; sid = idn - idst; }
+            if (cur <= 0) { cur = 0; st = t + 1; idst = idn; ust = uid; ucst = ucl; }
+            if (cur > best) { best = cur; bs = st; be = t + 1; sid = idn - idst; suid = uid - ust; sucl = ucl - ucst; }
         }
         out[k] = be - bs; out[n + k] = sid; out[2 * n + k] = mx(t1 - t0, 0); out[3 * n + k] = idn;
-        out[4 * n + k] = best;
+        out[4 * n + k] = best; out[5 * n + k] = sucl; out[6 * n + k] = suid; out[7 * n + k] = ucl;
+        out[8 * n + k] = uid;
     }
 }
 
 KERNEL void banded(ARGS) {  /* local, affine gaps 11 + 1, band +-w: out = member span, centre span, identities,
                                columns of the best cell's path. Rows only where the band has a valid cell (before:
                                all H = 0; after: none). The previous and this row in two buffers, swapped a row.
-                               ponytail: the band's rows in local memory (2.6 KB a thread at MAXB), shared memory per
+                               ponytail: the band's rows in local memory (3.7 KB a thread at MAXB), shared memory per
                                block if that shows */
     SUBST
     EACH(n) {
         const unsigned char *p = xm + (long long)im[k] * L, *q = xc + (long long)ic[k] * L;
-        int d = dg[k], B = 2 * w + 1, go = 11, ge = 1, best = 0, bt[4] = {0, 0, 0, 0}, bi = 0, bj = 0, cb = 0;
-        int Hb[2][MAXB], Fb[2][MAXB], Tb[2][4][MAXB], TFb[2][4][MAXB];
+        int d = dg[k], B = 2 * w + 1, go = 11, ge = 1, best = 0, bt[NT] = {0, 0, 0, 0, 0, 0}, bi = 0, bj = 0, cb = 0;
+        int Hb[2][MAXB], Fb[2][MAXB], Tb[2][NT][MAXB], TFb[2][NT][MAXB];
         u64 qa = ~0ULL, qw = 0;
         for (int b = 0; b < B; b++) {
             Hb[0][b] = 0; Fb[0][b] = NEG;
-            for (int r = 0; r < 4; r++) Tb[0][r][b] = TFb[0][r][b] = 0;
+            for (int r = 0; r < NT; r++) Tb[0][r][b] = TFb[0][r][b] = 0;
         }
         int i1 = mn(lm[k], lc[k] - d + w);
         for (int i = mx(0, -d - w); i < i1; i++, cb ^= 1) {
             int *Hp = Hb[cb], *Fp = Fb[cb], *H = Hb[cb ^ 1], *F = Fb[cb ^ 1];
             int (*Tp)[MAXB] = Tb[cb], (*TFp)[MAXB] = TFb[cb], (*T)[MAXB] = Tb[cb ^ 1], (*TF)[MAXB] = TFb[cb ^ 1];
-            int e = NEG, te[4] = {0, 0, 0, 0}, rmax = -1, bb = 0, pi = p[i];
+            int e = NEG, te[NT] = {0, 0, 0, 0, 0, 0}, rmax = -1, bb = 0, pr = p[i], pi = pr & 31;
             for (int b = 0; b < B; b++) {
-                int j = i + d + b - w, ok = j >= 0 && j < lc[k], c = ok ? at(q, j, &qa, &qw) : 0, up = b + 1 < B;
+                int j = i + d + b - w, ok = j >= 0 && j < lc[k], cr = ok ? at(q, j, &qa, &qw) : 0, up = b + 1 < B;
+                int c = cr & 31, um = pr < 32 && cr < 32, same = pi == c && pi < 20;  /* X never identical */
                 int hu = up ? Hp[b + 1] : NEG, fu = up ? Fp[b + 1] : NEG, op = hu - go - ge >= fu - ge;
                 F[b] = ok ? mx(hu - go - ge, fu - ge) : NEG;  /* from above: a gap in the centre */
-                for (int r = 0; r < 4; r++) TF[r][b] = up ? (op ? Tp[r][b + 1] : TFp[r][b + 1]) : 0;
-                TF[3][b] += 1;
+                for (int r = 0; r < NT; r++) TF[r][b] = up ? (op ? Tp[r][b + 1] : TFp[r][b + 1]) : 0;
+                TF[3][b] += 1; TF[5][b] += 1;
                 int fresh = Hp[b] <= 0, D = (fresh ? 0 : Hp[b]) + S[pi * 21 + c];  /* diagonal, or start here */
-                int td[4] = {fresh ? i : Tp[0][b], fresh ? j : Tp[1][b], (fresh ? 0 : Tp[2][b]) + (pi == c),
-                             (fresh ? 0 : Tp[3][b]) + 1};
+                int td[NT] = {fresh ? i : Tp[0][b], fresh ? j : Tp[1][b], (fresh ? 0 : Tp[2][b]) + same,
+                              (fresh ? 0 : Tp[3][b]) + 1, (fresh ? 0 : Tp[4][b]) + (same && um),
+                              (fresh ? 0 : Tp[5][b]) + um};
                 if (b) {  /* along the row: a gap in the member */
                     int g = H[b - 1] - go - ge, oe = g >= e - ge;
                     e = mx(g, e - ge);
-                    if (oe) for (int r = 0; r < 4; r++) te[r] = T[r][b - 1];
-                    te[3] += 1;
+                    if (oe) for (int r = 0; r < NT; r++) te[r] = T[r][b - 1];
+                    te[3] += 1; te[5] += 1;
                     if (!ok) e = NEG;
                 }
                 int h = mx(mx(D, F[b]), e);
-                for (int r = 0; r < 4; r++) T[r][b] = h == D ? td[r] : h == F[b] ? TF[r][b] : te[r];
+                for (int r = 0; r < NT; r++) T[r][b] = h == D ? td[r] : h == F[b] ? TF[r][b] : te[r];
                 H[b] = h = ok ? mx(h, 0) : 0;
                 if (h > rmax) { rmax = h; bb = b; }
             }
             if (rmax > best) {
                 best = rmax; bi = i; bj = i + d + bb - w;
-                for (int r = 0; r < 4; r++) bt[r] = T[r][bb];
+                for (int r = 0; r < NT; r++) bt[r] = T[r][bb];
             }
         }
         out[k] = bi - bt[0] + 1; out[n + k] = bj - bt[1] + 1; out[2 * n + k] = bt[2]; out[3 * n + k] = bt[3];
+        out[4 * n + k] = bt[4]; out[5 * n + k] = bt[5];
     }
 }
 """
@@ -637,11 +719,35 @@ def kcall(name, n, *args):
                                  ctypes.c_int(int(a)) for a in args))
 
 
+C0 = 0.0585  # chance identity of two pieces of BLOSUM62's background composition (sum of its frequencies squared)
+
+
+def need(xs, mem, cen, o, chunk=1 << 20):
+    """The identity each pair needs: --id, or with --comp, --id's excess over chance at C0 as the same share of what
+    chance leaves (1 - c), over the pair's own chance identity c, from the two pieces' compositions (X left out). Two
+    unrelated charged pieces (36% Asp+Glu+Lys, c ~0.15) then need 0.37, not 0.30: identity alone took them (full30's
+    composition clusters)."""
+    if not o.comp:
+        return o.id
+    u, inv = xp.unique(xp.concatenate([mem, cen]), return_inverse=True)
+    comp = xp.empty((len(u), 20), xp.float32)
+    for a in range(0, len(u), chunk):
+        r = (xs[u[a:a + chunk]] & 31).astype(xp.int64)
+        b = len(r)
+        cnt = xp.bincount((r + 21 * xp.arange(b)[:, None]).ravel(), minlength=21 * b).reshape(b, 21)[:, :20]
+        comp[a:a + b] = cnt / xp.maximum(cnt.sum(1, keepdims=True), 1)
+    im, ic = inv.ravel()[:len(mem)], inv.ravel()[len(mem):]
+    c = xp.empty(len(mem), xp.float32)
+    for a in range(0, len(mem), chunk):
+        c[a:a + chunk] = (comp[im[a:a + chunk]] * comp[ic[a:a + chunk]]).sum(1)
+    return xp.maximum(o.id, c + (o.id - C0) / (1 - C0) * (1 - c))
+
+
 def fscore(x, lens, mem, cen, diag, w=0, chunk=1 << 22):
     """score() (w = 0) or banded(x, ..., w) as one kernel a chunk; the same outputs."""
     assert 2 * w + 1 <= 33, "band: at most +-16 (MAXB)"
     s62 = dev(np.array([[int(v) for v in r.split()] for r in B62.splitlines()], np.int32).ravel())
-    L, n, k = x.shape[1], len(mem), 4 if w else 5
+    L, n, k = x.shape[1], len(mem), 6 if w else 9
     out = xp.empty((k, n), xp.int32)
     i32 = lambda v: xp.ascontiguousarray(v, dtype=xp.int32)  # noqa: E731
     for a in range(0, n, chunk):
@@ -683,12 +789,12 @@ def buckets(src, dl, cut, n, R, g0, g1, o, seed, chunk):
     for p in range(o.passes):
         for a in range(0, n, chunk):
             xc, lc = src(a, a + chunk), dl[a:a + chunk]
-            h = hashes(xc, lc, o.alph, o.k, seed + p)
+            h = hashes(xc, lc, o.alph, o.k, seed + p, o.mask_kmers)
             sel = (h <= dev(cut[p][a:a + chunk])[:, None]) & (h != MAXH)
             if R > 1:  # the range of a k-mer is by the first pass's hash, so a k-mer is in one range in every pass.
                 # By its low 32 bits: pass 0 keeps each piece's lowest hashes, so the top bits put most rows in the
                 # low ranges (89% in the lower half; task 0 got 1.6x the edges of task 1 in the trial's join)
-                h0 = h if p == 0 else hashes(xc, lc, o.alph, o.k, seed)
+                h0 = h if p == 0 else hashes(xc, lc, o.alph, o.k, seed, o.mask_kmers)
                 rg = (((h0 & xp.uint64(0xFFFFFFFF)) * xp.uint64(R)) >> xp.uint64(32)).astype(xp.int32)
                 sel &= (rg >= g0) & (rg < g1)
             i, j = xp.nonzero(sel)
@@ -729,7 +835,7 @@ def cuts(src, dl, n, o, seed, chunk=1 << 18, out=None):
     cut = np.empty((o.passes, n), np.uint64) if out is None else out
     for p in range(o.passes):
         for a in range(0, n, chunk):
-            h = xp.sort(hashes(src(a, a + chunk), dl[a:a + chunk], o.alph, o.k, seed + p), 1)
+            h = xp.sort(hashes(src(a, a + chunk), dl[a:a + chunk], o.alph, o.k, seed + p, o.mask_kmers), 1)
             cut[p, a:a + chunk] = host(h[:, min(o.m, h.shape[1]) - 1])
     return cut
 
@@ -793,11 +899,15 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18, cut=None, un
                 mi, ci = xp.searchsorted(inv, mem).astype(xp.int32), xp.searchsorted(inv, cen).astype(xp.int32)
             ok = xp.zeros(len(mem), bool)
             t1 = now()
-            sl, si, ol, oi, sc = (score if xp is np else fscore)(xs, ls, mi, ci, dg)  # one kernel on a GPU
+            sl, si, ol, oi, sc, su, sui, ou, oui = (score if xp is np else fscore)(xs, ls, mi, ci, dg)  # one kernel
             t["kernels"] += now() - t1  # of score
             lm, lc = dl[mem], dl[cen]
-            for nn, ii in ((sl, si), (ol, oi)):  # the best segment, or the whole overlap, passes
-                ok |= (nn >= o.cov * lm) & (nn >= o.cov * lc) & (ii >= o.id * nn) & (nn > 0)
+            r = xp.zeros(len(mem), xp.float32)  # the best identity of an option that covers enough (--comp's check)
+            for nn, ii, uc, ui in ((sl, si, su, sui), (ol, oi, ou, oui)):  # the best segment, or the whole overlap
+                cv = (nn >= o.cov * lm) & (nn >= o.cov * lc) & (nn > 0)
+                f = xp.minimum(ii / xp.maximum(nn, 1), xp.where(uc > 0, ui / xp.maximum(uc, 1), 0))  # unmasked caps it
+                ok |= cv & (ii >= o.id * nn) & (ui >= o.id * uc) & (uc > 0)
+                r = xp.where(cv, xp.maximum(r, f), r)
             key = xp.minimum(mem, cen).astype(xp.int64) * n + xp.maximum(mem, cen)  # exact to n = 3e9
             if o.band:  # the rest with an ungapped segment of score >= gmin: banded gapped alignment
                 g = xp.flatnonzero(~ok & (sc >= o.gmin))
@@ -816,10 +926,17 @@ def pairs(x, lens, sub, o, seed, t, task=0, tasks=1, chunk=1 << 18, cut=None, un
                 t0 = now()
                 t["keys"] += t0 - t1
                 t1 = now()
-                ms, cs, idn, col = (banded if xp is np else fscore)(xs, ls, mi[g], ci[g], dg[g], o.band)
+                ms, cs, idn, col, uid, ucl = (banded if xp is np else fscore)(xs, ls, mi[g], ci[g], dg[g], o.band)
                 t["kernels"] += now() - t1
-                ok[g] = (ms >= o.cov * lm[g]) & (cs >= o.cov * lc[g]) & (idn >= o.id * col)
+                ok[g] = (ms >= o.cov * lm[g]) & (cs >= o.cov * lc[g]) & (idn >= o.id * col) & (uid >= o.id * ucl) & (ucl > 0)
+                r[g] = xp.where(ok[g], xp.minimum(idn / xp.maximum(col, 1), uid / xp.maximum(ucl, 1)), r[g])
                 t["gapped pairs"] += len(g)
+            if o.comp:  # only the pairs that pass --id: the identity they need can only be higher (and the banded
+                # step is as without --comp: a pair passing --id ungapped isn't aligned again for its higher need)
+                t2 = now()
+                a_ = xp.flatnonzero(ok)
+                ok[a_] = r[a_] >= need(xs, mi[a_], ci[a_], o) - 1e-6
+                t["comp"] += now() - t2
             ku = host(xp.unique(key[ok]))  # on the device: the host's single-threaded sort was likely round 0's cost
             t1 = now()
             t["score"] += t1 - t0
@@ -857,6 +974,12 @@ def parser():
     ap.add_argument("--adj", type=int, default=0)
     ap.add_argument("--band", type=int, default=0, help="banded gapped alignment of +-band (0: ungapped only)")
     ap.add_argument("--gmin", type=int, default=20, help="ungapped score a pair needs for the gapped alignment")
+    ap.add_argument("--mask", type=float, default=0,
+                    help="prep: residues in 12-windows of entropy below this (bits; SEG's 2.2) are masked: a pair's "
+                         "identity is the lower of all columns' and unmasked columns' (0: none)")
+    ap.add_argument("--mask-kmers", action="store_true", help="masked residues seed no k-mers either")
+    ap.add_argument("--comp", action="store_true",
+                    help="the identity a pair needs rises with its chance identity, from the pieces' compositions")
     ap.add_argument("--range-rows", type=float, default=5e7,
                     help="k-mers on the device at once: the hash ranges are pieces x m x passes / this (2e7 on 16 GB)")
     ap.add_argument("--keys", help="write the keys of this MMseqs2 .index (the DB the FASTA came from) for names")
@@ -880,6 +1003,18 @@ def selftest():
             x[r, :len(q)] = [lut[a] for a in q]
         return x, lens
 
+    # --comp: background pieces need about --id, charged ones more; X and padding left out of the compositions
+    rng = np.random.default_rng(5)
+    bgf = np.array([.074, .052, .045, .054, .025, .034, .054, .074, .026, .068, .099, .058, .025, .047, .039, .057, .051,
+                    .013, .032, .073])
+    bg = ["".join(rng.choice(list(AA[:20]), 100, p=bgf / bgf.sum())) for _ in range(2)]
+    ch = ["".join(rng.choice(list("EKDNAE"), 100)) for _ in range(2)] + ["EKDNAEXXXX"]
+    xc_, _ = enc(bg + ch)
+    oc = parser().parse_args(["--id", "0.3", "--comp"])
+    nd = need(dev(xc_), xp.array([0, 2, 2]), xp.array([1, 3, 4]), oc)
+    assert abs(float(nd[0]) - 0.3) < 0.03 and float(nd[1]) > 0.4 and abs(float(nd[1]) - float(nd[2])) < 0.03, nd
+    assert need(None, None, None, parser().parse_args(["--id", "0.3"])) == 0.3
+    assert cover(3, np.zeros(0, np.int64), np.zeros(0, np.int64), np.arange(3)).tolist() == [0, 1, 2]  # no edges
     o = parser().parse_args(["--id", "0.5", "-k", "5", "-m", "10"])
     s = ["MKVLAAGIVGLPNVGKSTLFNALTGA", "MKVLAAGIVGLPNVGKSTLFNALTGA", "WWWWCCCCHHHHPPPPYYYYMMMMWW", "KVLAAGIVGLPNVGKSTLFNALTGA"]
     c = run(*enc(s), o)[0].tolist()
@@ -887,7 +1022,7 @@ def selftest():
     a, b = "MKVLAAGIVGLPNVGKSTLFNALTGAEELLKRWHE", "MKVLAAGIVGLPNVGKGGSTLFNALTGAEELLKRWHE"  # 2 inserted
     x, lens = enc([a, b])
     got = tuple(int(v[0]) for v in banded(x, dev(lens), dev(np.array([0])), dev(np.array([1])), dev(np.zeros(1, np.int32)), 4))
-    assert got == (len(a), len(b), len(a), len(b)), got
+    assert got == (len(a), len(b), len(a), len(b), len(a), len(b)), got  # nothing masked: unmasked = all
     # the fused kernels (CUDA on a GPU; cc on a CPU, if there is one) against the whole-array versions
     import shutil
     if xp is not np or shutil.which("cc"):
@@ -896,6 +1031,7 @@ def selftest():
         x = np.where(rng.random((600, 100)) < 0.3, rng.integers(0, 21, (600, 100)), np.tile(root, (2, 1))).astype(np.uint8)
         lens = rng.integers(20, 101, 600).astype(np.int32)
         x[np.arange(100)[None, :] >= lens[:, None]] = AA.index("X")
+        x[:300] |= np.where(rng.random((300, 100)) < 0.2, MASK, 0).astype(np.uint8)  # half the rows partly masked
         e = 5000
         m, c = dev(rng.integers(0, 600, e)), dev(rng.integers(0, 600, e))
         d = dev(np.where(rng.random(e) < 0.5, rng.integers(-3, 4, e), rng.integers(-99, 100, e)).astype(np.int32))
@@ -930,6 +1066,21 @@ def selftest():
     STAGE = False
     assert (staged == many).all(), (staged != many).sum()
     # packed, staged from the host, and gathered from the "device": the same clusters
+    xm_ = x | np.where(np.random.default_rng(4).random(x.shape) < 0.3, MASK, 0).astype(np.uint8)
+    for w_ in (16, 17, 100):  # the mask bits round trip, at any width
+        assert (unpack(pack(xm_[:, :w_], True), w_) == xm_[:, :w_]).all(), w_
+    # --mask's rule: a pair matching only over masked residues fails; the same pair unmasked passes
+    lc_ = "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+    pa_, pb_ = lc_ + "MKVLAAGIVGLPNVGKSTLF", lc_ + "WCHYPDERTNWCHYPDERTN"
+    xr, lr = enc([pa_, pb_])
+    for msk, want in ((False, 1), (True, 0)):
+        xx = xr.copy()
+        if msk:
+            mask(xx, lr, 2.2)
+            assert (xx[:, :40] >= MASK).all() and not (xx[:, 50:] >= MASK).any()  # its edge: windows reaching in
+        sg = [int(v[0]) for v in score(xx, dev(lr), dev(np.array([0])), dev(np.array([1])), dev(np.zeros(1, np.int32)))]
+        ok_ = sg[2] >= 0.3 * 60 and sg[3] >= 0.3 * sg[2] and sg[8] >= 0.3 * sg[7] and sg[7] > 0
+        assert ok_ == want, (msk, sg)
     xq, L = pack(x), x.shape[1]
     assert (unpack(xq, L) == x).all() and xq.dtype == np.uint16 and xq.shape[1] == -(-L // 3)
     global ONDEV
@@ -1004,7 +1155,8 @@ def selftest():
                 ids, xd_, ld_ = read_db(db, rust=v)
                 assert (ids == np.arange(len(fam))).all() and (xd_ == x).all() and (ld_ == lens).all(), (comp, v)
         run_("--part", "prep", d / "db1", d / "wdb")
-        if lib():  # a .dbs.tsv: two DBs (the second's keys from 100), a subset of each: those rows, in turn
+        if lib():  # a .dbs.tsv: two DBs (the second's keys from 100, then from 0 at offset 2**32 + 100), a subset of
+            # each: those rows, in turn
             h = len(fam) // 2
             (d / "a.faa").write_text("".join(f">s{i}\n{q}\n" for i, q in enumerate(fam[:h])))
             (d / "b.faa").write_text("".join(f">s{i}\n{q}\n" for i, q in enumerate(fam[h:])))
@@ -1014,12 +1166,18 @@ def selftest():
             ka, kb = np.arange(0, h, 2), 100 + np.arange(0, len(fam) - h, 3)
             np.save(d / "ka.npy", ka[::-1]), np.save(d / "kb.npy", kb)  # any order
             (d / "in.dbs.tsv").write_text(f"{d / 'db_a'}\t{d / 'ka.npy'}\n{d / 'db_b'}\t{d / 'kb.npy'}\n")
-            run_("--part", "prep", d / "in.dbs.tsv", d / "wm")
-            xw, unw = load_x(d / "wm")
-            xm, rows = unw(np.asarray(xw)), np.concatenate([ka, kb - 100 + h])
-            assert (np.load(d / "wm" / "ids.npy") == np.concatenate([ka, kb])).all()
-            assert (xm == x[rows][:, :xm.shape[1]]).all()  # its width: the longest of those rows
-            assert (np.load(d / "wm" / "lens.npy") == lens[rows]).all()
+            subprocess.run(["mmseqs", "createdb", d / "b.faa", d / "db_c", "--compressed", "1", "--shuffle", "0", "-v",
+                            "1"], check=True)
+            np.save(d / "kc.npy", kb - 100)
+            (d / "off.dbs.tsv").write_text(f"{d / 'db_a'}\t{d / 'ka.npy'}\t0\n{d / 'db_c'}\t{d / 'kc.npy'}\t"
+                                           f"{2**32 + 100}\n")
+            for m, w, kk in (("in", "wm", kb), ("off", "wo", kb - 100 + 2**32 + 100)):
+                run_("--part", "prep", d / f"{m}.dbs.tsv", d / w)
+                xw, unw = load_x(d / w)
+                xm, rows = unw(np.asarray(xw)), np.concatenate([ka, kb - 100 + h])
+                assert (np.load(d / w / "ids.npy") == np.concatenate([ka, kk])).all(), m
+                assert (xm == x[rows][:, :xm.shape[1]]).all()  # its width: the longest of those rows
+                assert (np.load(d / w / "lens.npy") == lens[rows]).all()
         xw, unw = load_x(d / "wdb")
         assert (unw(np.asarray(xw)) == x).all() and (np.load(d / "wdb" / "ids.npy") == np.arange(len(fam))).all()
     print(f"selftest ok ({'GPU' if xp is not np else 'numpy'}; host: {'gpuhost' if lib() else 'numpy'})")
@@ -1080,10 +1238,16 @@ def main():
             names, x, lens = read(a.inp, names=not a.keys, out=d / "x8.npy")
             ids = ids_of(a, names, len(lens))
         int32_ok(len(lens))  # here, on the CPU, not after the GPU queue
+        if a.mask:
+            t0m = now()
+            t["masked residues"] = mask(x, lens, a.mask)
+            t["mask"] = now() - t0m
         # packed (x.npy, width.npy): the edges' random reads and the device copy 2/3 the size
-        xo = np.lib.format.open_memmap(d / "x.tmp.npy", "w+", np.uint16, (len(lens), -(-x.shape[1] // 3)))
+        L_ = x.shape[1]
+        xo = np.lib.format.open_memmap(d / "x.tmp.npy", "w+", np.uint16,
+                                       (len(lens), -(-L_ // 3) + (-(-L_ // 16) if a.mask else 0)))
         for b in range(0, len(lens), 1 << 22):
-            xo[b:b + (1 << 22)] = pack(x[b:b + (1 << 22)])
+            xo[b:b + (1 << 22)] = pack(x[b:b + (1 << 22)], bool(a.mask))
         xo.flush()
         np.save(d / "width.npy", np.int64(x.shape[1]))
         del xo, x
@@ -1133,6 +1297,10 @@ def main():
     names, x, lens = read(a.inp, names=not a.keys)
     ids = ids_of(a, names, len(lens))
     t["read"] = now() - t0
+    if a.mask:
+        t0 = now()
+        t["masked residues"] = mask(x, lens, a.mask)
+        t["mask"] = now() - t0
     centre, t2 = run(x, lens, a, a.tasks)
     t.update(t2)
     write(a.out, ids, centre)
