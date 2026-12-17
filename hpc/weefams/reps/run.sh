@@ -16,14 +16,21 @@
 set -euo pipefail
 [[ -f run.sh && -f ../site.config ]] || { echo "submit from the run's directory: cd reps && sbatch run.sh" >&2; exit 1; }
 : "${RELEASE:?set RELEASE to the release directory}"
-: "${CLUSTERS:?set CLUSTERS to the 30% cluster table of the MGnify90 representatives (pieces30's CLUSTERS)}"
+: "${CLUSTERS:?set CLUSTERS to the 30% cluster table of the MGnify90 representatives, as pieces30 used}"
 sif=../weefams_0.16.sif
 [[ -f $sif ]] || { echo "no $sif: run 00-container first" >&2; exit 1; }
 out=${OUT:-out}
 mkdir -p "$out"
 bin=$(command -v apptainer || command -v singularity)
-"$bin" exec "$sif" python /opt/mgx/phase4/pieces.py chop --whole --release "$(realpath "$RELEASE")" \
-    --clusters "$(realpath "$CLUSTERS")" --dir "$out" --frac "${FRAC:-1}" --shards "${SHARDS:-8}" \
+# as subset/run.sh: paths as given (/nfs/production may resolve to /gpfs/production, which the container may not have),
+# and the top directory of each input bound, as given and as resolved
+release=$(realpath -s "$RELEASE") clusters=$(realpath -s "$CLUSTERS")
+binds=()
+for p in "$release" "$clusters" "$(realpath "$RELEASE")" "$(realpath "$CLUSTERS")"; do
+    t=/$(cut -d/ -f2 <<< "$p"); [[ " ${binds[*]-} " == *" $t "* ]] || binds+=(-B "$t")
+done
+"$bin" exec "${binds[@]}" "$sif" python /opt/mgx/phase4/pieces.py chop --whole --release "$release" \
+    --clusters "$clusters" --dir "$out" --frac "${FRAC:-1}" --shards "${SHARDS:-8}" \
     --threads "${SLURM_CPUS_PER_TASK:-32}" --mem-gb 192
 echo "proteins per file (cumulative): $(cat "$out/shards.json")"
 ls -l "$out"/fasta/
