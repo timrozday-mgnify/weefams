@@ -114,6 +114,10 @@ PROTEINS="$PWD/../reps/full/fasta/proteins_*.fa.gz" CLUSTERS=../pieces30/out/clu
     LADDER="<from the trial>" sbatch run.sh
 ```
 
+- **Two different `CLUSTERS`:** `reps` takes the whole-protein 30% table pieces30 was given (members `MGYP<digits>`);
+  the ladder takes pieces30's `clusters.tsv.gz` (members `MGYP…_<start>`). `reps` stops on a table of pieces, and its
+  log ends with the proteins written: that should equal pieces30's `summary.json` `proteins` (1,661,142,385 for
+  `full30`).
 - **No `SAMPLE`:** a pieces30 trial is already a hash fraction of the proteins, and its clusters were made at that
   density, so `reps` with the same `FRAC` gives exactly its proteins.
 - **Rung sizes:** at 1/64, ≥ 100 members is 46.6 k clusters and ≥ 25 is 199 k. A full-scale cluster holds about 64×

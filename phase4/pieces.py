@@ -90,10 +90,17 @@ def chop(a):
     d = Path(a.dir)
     cut = "" if a.frac >= 1 else f"WHERE hash(id) < CAST({a.frac!r} * 18446744073709551615 AS UBIGINT)"
     starts = f"list_distinct(list_append(range(0, greatest(L - {a.piece}, 0) + 1, {a.step}), greatest(L - {a.piece}, 0)))"
+    # members must be whole proteins, MGYP<digits>: a piece table's MGYP…_<start> would cast to a wrong id (DuckDB
+    # reads _ as a digit separator), so a check of the first rows, then a strict cast that fails on any other row
+    bad = con.execute(f"""SELECT m FROM (SELECT m FROM read_csv('{a.clusters}', delim='\t', header=false,
+        columns={{'r': 'VARCHAR', 'm': 'VARCHAR'}}) LIMIT 1000) WHERE NOT regexp_full_match(m, 'MGYP[0-9]+') LIMIT 1""").fetchall()
+    if bad:
+        sys.exit(f"{a.clusters}: member {bad[0][0]!r} is not MGYP<digits>; --clusters is the whole-protein 30% table "
+                 "(the MGnify90 representatives'), not a table of pieces such as pieces30's clusters.tsv.gz")
     shutil.rmtree(d / "proteins", ignore_errors=True)
     con.execute(f"""
         COPY (
-          WITH reps AS (SELECT id FROM (SELECT CAST(substr(m, 5) AS BIGINT) AS id
+          WITH reps AS (SELECT id FROM (SELECT CAST(regexp_extract(m, '^MGYP([0-9]+)$', 1) AS BIGINT) AS id
                         FROM read_csv('{a.clusters}', delim='\t', header=false, columns={{'r': 'VARCHAR', 'm': 'VARCHAR'}}))
                         {cut})
           SELECT protein_id, sequence, {SHARD.format(n=a.shards)} AS shard
