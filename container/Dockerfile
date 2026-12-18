@@ -35,7 +35,7 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.
 RUN if [ "$(uname -m)" = x86_64 ]; then pip install --no-cache-dir "cupy-cuda12x==14.2.0" \
         "cuda-toolkit[cudart,nvrtc]==12.*"; fi
 COPY phase4/*.py /opt/mgx/phase4/
-COPY explore/propose*.py explore/gpuclust.py /opt/mgx/explore/
+COPY explore/propose*.py explore/gpuclust.py explore/cluster_quality.py /opt/mgx/explore/
 COPY segjoin/segjoin.py /opt/mgx/segjoin/
 COPY --from=rust /src/segjoin/target/release/libsegjoin.so /opt/mgx/segjoin/target/release/
 COPY --from=rust /src/gpuhost/target/release/libgpuhost.so /opt/mgx/gpuhost/target/release/

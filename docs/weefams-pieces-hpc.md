@@ -602,6 +602,9 @@ Per task, where each should run:
    - Compare the costs from `stages*.tsv`.
    - Check quality on the pfam subset, where Pfam scores it.
 7. ~~Close the last 0.9 points of reach~~: done, with two hash passes (reach 0.883, as `cluster -s 4`).
+8. **To do once the full30 rerun has finished:** score its clusters against Pfam (`pieces30/quality.sh`; "The full30
+   rerun" below, step 7). This checks the 32-bit key fix, `--mask` and `--comp` at full scale, and whether drift along
+   domains or family mixing differs from the pfam sample's.
 
 **Full-scale estimate from the A100 benchmark** (linear from the 499k 30% run: 41 s at first, 19 s with the sequences
 on the device, 6.4 s with the fused kernels):
@@ -1181,3 +1184,62 @@ Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs 
 
 **Resubmitting** a fraction resumes after its last finished stage. To rerun one from the start, delete its
 directory.
+
+### The full30 rerun (2026-12-17; image 0.16 with `--mask`, `--comp`, the key fix and `explore/cluster_quality.py`)
+
+The first full30 run's clusters are invalid: MMseqs2 20 keeps DB keys as 32-bit, and shard 7's keys (from
+3,929,412,302) passed 2³² and wrapped onto shard 0's (0 of 171 sampled shard-7 members aligned to their
+representative). The code now keeps each shard's DBs on its own keys and adds the offset outside MMseqs2, and the 30%
+rung adds `--mask 2.2` (prep) and `--comp` ("A clusterer of our own for the GPU"). A rerun is from chop, in a new
+`OUT`: the code refuses to resume a directory whose DBs have global keys.
+
+1. **The image** (laptop): `container/build.sh` writes `data/container/weefams_0.16_amd64.tar`, with its `.sha256`.
+2. **Copy it and its `.sha256`** to `<base>/weefams_runs/weefams/`, and check it there:
+   `sha256sum -c weefams_0.16_amd64.tar.sha256`.
+3. **Copy `hpc/weefams/pieces30/`** (`run.sh` and the new `quality.sh`) from the repository to
+   `<base>/weefams_runs/weefams/pieces30/`.
+4. **Build the `.sif`** and its smoke test (it replaces the old one: no pieces30 job may be running on it):
+   ```bash
+   cd <base>/weefams_runs/weefams/00-container && sbatch run.sh
+   ```
+   Its log ends with `pieces selftest ok`, gpuclust's `selftest ok`, and weefams' and propose's self-checks.
+5. **The rerun**, as the last full run but in a new `OUT`:
+   ```bash
+   cd <base>/weefams_runs/weefams/pieces30
+   RELEASE=/path/release CLUSTERS=/path/clusters_30.tsv RUNG30=gpuclust OUT=full30m GRES=gpu:a100:1 \
+       TIME_SHARD=12:00:00 TIME_FINAL=12:00:00 FINAL_TASKS=6 LOCAL=/tmp MEM_TASK=210G bash run.sh
+   ```
+6. **While it runs:**
+   - each `gpuprep` stage's log line now has `masked residues` and `mask` (about 15 s a million pieces a thread, on
+     4 threads: ~1 h a shard, ~1.7 h for the join's prep);
+   - the GPU kernels count unmasked columns too, which hasn't run on a GPU before: on the CPU it made scoring ~35%
+     slower. Compare `kernels` in `stages*.tsv` with the last run's.
+7. **When it has finished: cluster quality against Pfam** (`explore/cluster_quality.py`, through `quality.sh`):
+   - Once: download `Pfam-A.clans.tsv.gz` and `Pfam-A.hmm.dat.gz` from Pfam's FTP (`current_release/`) into a
+     directory, e.g. `<base>/pfam/`. The release's `mgy_proteins_pfam.parquet` gives the domains; the script stops
+     with the columns it found if they aren't `protein_id, pfam_accession, hmm_from, hmm_to, env_from, env_to`.
+   - Then:
+     ```bash
+     cd <base>/weefams_runs/weefams/pieces30
+     RELEASE=/path/release OUT=full30m PFAM=<base>/pfam sbatch quality.sh
+     ```
+     (`FRAC=0.001` by default: every member of 0.1% of the clusters. 16 cores, 64 GB, up to 8 h: most of it the scan
+     of the release's Pfam table.)
+   - Bring back `full30m/quality.txt`. On the 400k pfam sample's pieces30 run (every cluster) it gave: pure 0.820,
+     core 0.948, apart 0.064, off_rep 0.048; off-family members boundary 0.092, none 0.060, same clan 0.006, other
+     0.006, neighbour 0.004; drift only in models of 300 columns or more (apart 0.105, and 92% of all apart pairs
+     MFS_1, its two halves). Full30 should be close to that. Worth a look if it isn't: `other` well above 0.01
+     (unrelated families joined), `apart` above ~0.1 outside MFS-like families (a chain along domains), or
+     cluster-protein reach often past 200 residues.
+   - Then the spot check (`spot.py`, `spot2.py`) on `full30m`: shard 7's clusters should now align.
+
+**What the pfam sample showed about the chopping** (pieces30 run locally on the 400k sample, 2026-12-17):
+- Drift along domains is small. Members of a cluster's family share one HMM column in 95% of cases. The pairs that
+  share none are 6% of pairs, 92% of them MFS_1 about half the model apart: its two homologous 6-helix halves, joined
+  by real homology.
+- Off-family members are mostly pieces across a domain boundary (9%) or pieces in no Pfam domain (6%). Unrelated
+  families are 0.6% of members.
+- A chopping artefact that doesn't matter: the last piece ends at the protein's end, so it overlaps the piece before
+  it by 60–90 identical residues, and 76% of such pairs share a cluster. A chop with a shorter tail piece instead (from
+  the step after the last whole piece) removed those links but left drift in HMM coordinates as it was (0.064 → 0.065),
+  cost reach (0.658 → 0.656 of domains held by a cluster of their family) and made 25% more clusters. It was not kept.
