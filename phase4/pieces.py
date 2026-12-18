@@ -60,8 +60,11 @@ L13 = ["--alph-size", "aa:13,nucl:5", "-k", 7, "--kmer-per-seq", 50]
 GPUCLUST = Path(__file__).resolve().parents[1] / "explore" / "gpuclust.py"
 # --comp: the identity a pair needs rises with its chance identity (full30's charged, composition-joined clusters)
 # --mask (prep's): low-entropy stretches can lower a pair's identity, never raise it above the rest of its alignment's
-MASK30 = ["--mask", 2.2]
-G30 = ["--id", 0.3, "--alph", 13, "-k", 7, "-m", 50, "--adj", 3, "--passes", 2, "--rounds", 2, "--band", 8, "--gmin", 50, "--comp"]
+# --mask-kmers 1.8 (prep's and the k-mer stages'): no k-mers over the lowest-entropy stretches (66k set: 56 -> 36 s on
+# the CPU, the families kept; 2.2's dropped them)
+MASK30 = ["--mask", 2.2, "--mask-kmers", 1.8]
+G30 = ["--id", 0.3, "--alph", 13, "-k", 7, "-m", 50, "--adj", 3, "--passes", 2, "--rounds", 2, "--band", 8, "--gmin", 50, "--comp",
+       "--mask-kmers", 1.8]
 
 
 def du(d):

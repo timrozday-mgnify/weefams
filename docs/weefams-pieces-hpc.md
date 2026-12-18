@@ -454,6 +454,12 @@ The two gpuclust settings to use (in the script's docstring), both with `--adj 3
   masked residues as X (charged merges 4, but ABC 30, glycine repeats 52: X changes the alignments), and
   `--mask-kmers` (no k-mers from masked residues: 2.5× faster, but the same family losses, those families being
   found through their low-complexity stretches).
+- And `--mask-kmers 1.8` (2026-12-18, prep and the k-mer stages): no k-mers over residues in windows below 1.8 bits,
+  stricter than the identity's 2.2, so only the near-homopolymers and short repeats stop seeding. On the 66k set
+  (with `--mask 2.2 --comp`): 56 → 36 s on the CPU, nearly all of it alignment (pairs scored only 5% fewer: the pairs
+  it drops are the low-complexity ones, the costliest to align); charged merged 2,153 → 1,752; family splits +18;
+  every spot cluster within one member. 2.0 took 24 s but cost 56 splits and c2 64 → 59; 2.2 is the plain
+  `--mask-kmers` above. Prep keeps a second plane of mask bits for it (+21% of `x.npy` at L 100).
 
 **What made the difference:**
 - **Seeding:**
@@ -1185,12 +1191,12 @@ Layout as `hpc/weefams/README.md`: the repository at `<base>/weefams`, the runs 
 **Resubmitting** a fraction resumes after its last finished stage. To rerun one from the start, delete its
 directory.
 
-### The full30 rerun (2026-12-17; image 0.16 with `--mask`, `--comp`, the key fix and `explore/cluster_quality.py`)
+### The full30 rerun (2026-12-17; image 0.16 with `--mask`, `--mask-kmers 1.8`, `--comp`, the key fix and `explore/cluster_quality.py`)
 
 The first full30 run's clusters are invalid: MMseqs2 20 keeps DB keys as 32-bit, and shard 7's keys (from
 3,929,412,302) passed 2³² and wrapped onto shard 0's (0 of 171 sampled shard-7 members aligned to their
 representative). The code now keeps each shard's DBs on its own keys and adds the offset outside MMseqs2, and the 30%
-rung adds `--mask 2.2` (prep) and `--comp` ("A clusterer of our own for the GPU"). A rerun is from chop, in a new
+rung adds `--mask 2.2 --mask-kmers 1.8` (prep, and 1.8 in the k-mer stages) and `--comp` ("A clusterer of our own for the GPU"). A rerun is from chop, in a new
 `OUT`: the code refuses to resume a directory whose DBs have global keys.
 
 1. **The image** (laptop): `container/build.sh` writes `data/container/weefams_0.16_amd64.tar`, with its `.sha256`.
@@ -1210,10 +1216,11 @@ rung adds `--mask 2.2` (prep) and `--comp` ("A clusterer of our own for the GPU"
        TIME_SHARD=12:00:00 TIME_FINAL=12:00:00 FINAL_TASKS=6 LOCAL=/tmp MEM_TASK=210G bash run.sh
    ```
 6. **While it runs:**
-   - each `gpuprep` stage's log line now has `masked residues` and `mask` (about 15 s a million pieces a thread, on
+   - each `gpuprep` stage's log line now has `masked residues`, `k-mer masked residues` (3–20% of the masked ones on
+     the test sets) and `mask` (about 15 s a million pieces a thread, on
      4 threads: ~1 h a shard, ~1.7 h for the join's prep);
    - the GPU kernels count unmasked columns too, which hasn't run on a GPU before: on the CPU it made scoring ~35%
-     slower. Compare `kernels` in `stages*.tsv` with the last run's.
+     slower, and `--mask-kmers 1.8` took about as much back. Compare `kernels` in `stages*.tsv` with the last run's.
 7. **When it has finished: cluster quality against Pfam** (`explore/cluster_quality.py`, through `quality.sh`):
    - Once: download `Pfam-A.clans.tsv.gz` and `Pfam-A.hmm.dat.gz` from Pfam's FTP (`current_release/`) into a
      directory, e.g. `<base>/pfam/`. The release's `mgy_proteins_pfam.parquet` gives the domains; the script stops

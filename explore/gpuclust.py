@@ -10,7 +10,7 @@
    sequence), residues in low-entropy windows carry a mask bit (32 in their code): they align and score as usual, but
    a pair's identity is the lower of its identity over all columns and over the columns where neither residue is
    masked, so matching low-complexity stretches can lower a pair's identity but never raise it above the rest of its
-   alignment's (--mask-kmers: they seed no k-mers either). With --comp the identity a
+   alignment's (--mask-kmers: they seed no k-mers either; --mask-kmers T: those under windows below T bits don't). With --comp the identity a
    pair needs rises with its chance identity (sum over residues of p_a q_a, the two pieces' compositions): --id is
    for pieces of background composition (C0), and the excess over chance it stands for is asked of every pair.
 4. Greedy cover: nodes ranked by degree; a node is a centre unless a better-ranked centre is its neighbour; each
@@ -170,11 +170,12 @@ LUT[np.frombuffer(AA.encode(), np.uint8)] = np.arange(len(AA))
 
 
 MASK = 32  # a residue code's mask bit (codes 0..20: the residue is code & 31)
+KMASK = 64  # --mask-kmers T's bit (with MASK): no k-mer over it
 
 
-def mask(x, lens, t, w=12, chunk=1 << 14, threads=4):
+def mask(x, lens, t, kt=0, w=12, chunk=1 << 14, threads=4):
     """SEG-like, in place: residues under any w-window of entropy < t bits (of its residues, X left out) get the mask
-    bit (32). Once a sequence, in prep. Threads over chunks (numpy releases the GIL in part: 4 threads ~2.8x, more no
+    bit (32), and under one < kt bits KMASK too (--mask-kmers T). (masked, k-masked) residues. Once a sequence, in prep. Threads over chunks (numpy releases the GIL in part: 4 threads ~2.8x, more no
     faster). ponytail: ~15 s a million pieces a thread (1.7 h for full30's join at 4); in gpuhost (Rust) if prep's
     mask timer dominates."""
     from concurrent.futures import ThreadPoolExecutor
@@ -184,40 +185,46 @@ def mask(x, lens, t, w=12, chunk=1 << 14, threads=4):
         xc, lc = np.asarray(x[a:a + chunk]), lens[a:a + chunk]
         n, L = xc.shape
         if L < w:
-            return 0
+            return 0, 0
         cs = np.zeros((n, L + 1, 21), np.int16)
-        cs[:, 1:] = np.cumsum(eye[xc], 1)
+        cs[:, 1:] = np.cumsum(eye[xc & 31], 1)
         c = (cs[:, w:, :20] - cs[:, :-w, :20]).astype(np.float32)
         tot = c.sum(2)
         p = c / np.maximum(tot, 1)[..., None]
         ent = -(p * np.log2(np.where(p > 0, p, 1))).sum(2)
-        low = (ent < t) & (tot >= w - 2) & (np.arange(L - w + 1)[None] + w <= lc[:, None])
-        d = np.zeros((n, L + 1), np.int16)
-        i, j = np.nonzero(low)
-        np.add.at(d, (i, j), 1)
-        np.add.at(d, (i, j + w), -1)
-        m = np.cumsum(d[:, :L], 1) > 0
-        xc[m] |= MASK
+        ok = (tot >= w - 2) & (np.arange(L - w + 1)[None] + w <= lc[:, None])
+        got = []
+        for tt, bit in ((t, MASK), (kt, MASK | KMASK)):
+            d = np.zeros((n, L + 1), np.int16)
+            i, j = np.nonzero((ent < tt) & ok)
+            np.add.at(d, (i, j), 1)
+            np.add.at(d, (i, j + w), -1)
+            m = np.cumsum(d[:, :L], 1) > 0
+            xc[m] |= bit
+            got.append(int(m.sum()))
         x[a:a + chunk] = xc
-        return int(m.sum())
+        return tuple(got)
 
     with ThreadPoolExecutor(threads or os.cpu_count()) as pool:
-        return sum(pool.map(one, range(0, len(lens), chunk)))
+        return tuple(int(v) for v in np.sum(list(pool.map(one, range(0, len(lens), chunk))), 0))
 
 
-def pack(x, masked=False):
+def pack(x, masked=0):
     """(n, L) residue codes (0..20) -> (n, ceil(L / 3)) uint16, three to a word (21**3 = 9261 < 2**16): 2/3 of the
-    bytes, so the full join's sequences (115 GB) take 77 GB. Padded with X. masked: the mask bits after them,
-    ceil(L / 16) words (+21% at L 100)."""
+    bytes, so the full join's sequences (115 GB) take 77 GB. Padded with X. masked: that many planes of mask bits
+    after them (MASK's, then KMASK's), ceil(L / 16) words each (+21% at L 100)."""
     n, L = x.shape
     y = np.full((n, 3 * -(-L // 3)), AA.index("X"), np.uint16)
     y[:, :L] = x & 31
     r = y[:, 0::3] * 441 + y[:, 1::3] * 21 + y[:, 2::3]
     if not masked:
         return r
-    b = np.zeros((n, 16 * -(-L // 16)), np.uint8)
-    b[:, :L] = x >> 5
-    return np.concatenate([r, np.packbits(b, axis=1, bitorder="little").view(np.uint16)], 1)
+    planes = [r]
+    for p in range(int(masked)):
+        b = np.zeros((n, 16 * -(-L // 16)), np.uint8)
+        b[:, :L] = (x >> (5 + p)) & 1
+        planes.append(np.packbits(b, axis=1, bitorder="little").view(np.uint16))
+    return np.concatenate(planes, 1)
 
 
 def unpack(v, L):
@@ -228,9 +235,10 @@ def unpack(v, L):
     out = m.empty((v.shape[0], 3 * W), m.uint8)
     out[:, 0::3], out[:, 1::3], out[:, 2::3] = r // 441, r // 21 % 21, r % 21
     out = out[:, :L]
-    if v.shape[1] > W:  # the mask bits
-        bits = (v[:, W:, None].astype(m.uint32) >> m.arange(16, dtype=m.uint32)) & 1
-        out |= (bits.reshape(v.shape[0], -1)[:, :L] << 5).astype(m.uint8)
+    Wb = -(-L // 16)
+    for p in range((v.shape[1] - W) // Wb):  # the mask bit planes
+        bits = (v[:, W + p * Wb:W + (p + 1) * Wb, None].astype(m.uint32) >> m.arange(16, dtype=m.uint32)) & 1
+        out |= (bits.reshape(v.shape[0], -1)[:, :L] << (5 + p)).astype(m.uint8)
     return m.ascontiguousarray(out)
 
 
@@ -366,9 +374,9 @@ def read_dbs(manifest, out=None):
     return np.concatenate([p[1] for p in parts]), x, lens
 
 
-def hashes(xc, lc, alph, k, seed, mk=False):
+def hashes(xc, lc, alph, k, seed, mk=None):
     """The k-mer hashes of a chunk (on the device): (rows, positions) uint64, MAXH past the end (and with mk, over a
-    masked residue)."""
+    residue with KMASK if mk > 0, else MASK)."""
     r = dev(REDUCE[alph])[xc & 31]
     n, L = xc.shape
     w = max(L - k + 1, 1)
@@ -378,8 +386,9 @@ def hashes(xc, lc, alph, k, seed, mk=False):
     h = (code.astype(xp.uint64) ^ xp.uint64(seed * 0x9E3779B97F4A7C15 & (2**64 - 1))) * xp.uint64(0xBF58476D1CE4E5B9)
     h ^= h >> xp.uint64(31)
     h[xp.arange(w)[None, :] > (lc[:, None] - k)] = MAXH
-    if mk:
-        nm = xp.concatenate([xp.zeros((n, 1), xp.int32), xp.cumsum(xc >= MASK, 1, dtype=xp.int32)], 1)
+    if mk is not None:
+        hit = (xc & KMASK) > 0 if mk > 0 else xc >= MASK
+        nm = xp.concatenate([xp.zeros((n, 1), xp.int32), xp.cumsum(hit, 1, dtype=xp.int32)], 1)
         h[(nm[:, k:k + w] - nm[:, :w]) > 0] = MAXH
     return h
 
@@ -977,7 +986,9 @@ def parser():
     ap.add_argument("--mask", type=float, default=0,
                     help="prep: residues in 12-windows of entropy below this (bits; SEG's 2.2) are masked: a pair's "
                          "identity is the lower of all columns' and unmasked columns' (0: none)")
-    ap.add_argument("--mask-kmers", action="store_true", help="masked residues seed no k-mers either")
+    ap.add_argument("--mask-kmers", type=float, nargs="?", const=0, default=None,
+                    help="no k-mers over masked residues; with T, only over residues in 12-windows below T bits "
+                         "(stricter than --mask's)")
     ap.add_argument("--comp", action="store_true",
                     help="the identity a pair needs rises with its chance identity, from the pieces' compositions")
     ap.add_argument("--range-rows", type=float, default=5e7,
@@ -1066,9 +1077,12 @@ def selftest():
     STAGE = False
     assert (staged == many).all(), (staged != many).sum()
     # packed, staged from the host, and gathered from the "device": the same clusters
-    xm_ = x | np.where(np.random.default_rng(4).random(x.shape) < 0.3, MASK, 0).astype(np.uint8)
-    for w_ in (16, 17, 100):  # the mask bits round trip, at any width
-        assert (unpack(pack(xm_[:, :w_], True), w_) == xm_[:, :w_]).all(), w_
+    rr_ = np.random.default_rng(4).random(x.shape)
+    xm_ = x | np.where(rr_ < 0.3, MASK, 0).astype(np.uint8)
+    xk_ = xm_ | np.where(rr_ < 0.1, KMASK, 0).astype(np.uint8)
+    for w_ in (16, 17, 100):  # the mask bits round trip, at any width, one plane or two
+        assert (unpack(pack(xm_[:, :w_], 1), w_) == xm_[:, :w_]).all(), w_
+        assert (unpack(pack(xk_[:, :w_], 2), w_) == xk_[:, :w_]).all(), w_
     # --mask's rule: a pair matching only over masked residues fails; the same pair unmasked passes
     lc_ = "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
     pa_, pb_ = lc_ + "MKVLAAGIVGLPNVGKSTLF", lc_ + "WCHYPDERTNWCHYPDERTN"
@@ -1077,7 +1091,12 @@ def selftest():
         xx = xr.copy()
         if msk:
             mask(xx, lr, 2.2)
+            assert not (xx & KMASK).any()
             assert (xx[:, :40] >= MASK).all() and not (xx[:, 50:] >= MASK).any()  # its edge: windows reaching in
+            mask(xx, lr, 2.2, 1.0)  # the poly-Q's entropy is 0: --mask-kmers 1.0 takes it, k-mers too
+            h_ = hashes(dev(xx), dev(lr), 13, 5, 0, 1.0)
+            assert (h_[:, :30] == MAXH).all() and (h_[:, 50:56] != MAXH).all()
+            xx &= ~np.uint8(KMASK)
         sg = [int(v[0]) for v in score(xx, dev(lr), dev(np.array([0])), dev(np.array([1])), dev(np.zeros(1, np.int32)))]
         ok_ = sg[2] >= 0.3 * 60 and sg[3] >= 0.3 * sg[2] and sg[8] >= 0.3 * sg[7] and sg[7] > 0
         assert ok_ == want, (msk, sg)
@@ -1238,16 +1257,18 @@ def main():
             names, x, lens = read(a.inp, names=not a.keys, out=d / "x8.npy")
             ids = ids_of(a, names, len(lens))
         int32_ok(len(lens))  # here, on the CPU, not after the GPU queue
+        assert a.mask or not a.mask_kmers, "--mask-kmers T needs --mask"
+        planes = bool(a.mask) + bool(a.mask_kmers)
         if a.mask:
             t0m = now()
-            t["masked residues"] = mask(x, lens, a.mask)
+            t["masked residues"], t["k-mer masked residues"] = mask(x, lens, a.mask, a.mask_kmers or 0)
             t["mask"] = now() - t0m
         # packed (x.npy, width.npy): the edges' random reads and the device copy 2/3 the size
         L_ = x.shape[1]
         xo = np.lib.format.open_memmap(d / "x.tmp.npy", "w+", np.uint16,
-                                       (len(lens), -(-L_ // 3) + (-(-L_ // 16) if a.mask else 0)))
+                                       (len(lens), -(-L_ // 3) + planes * -(-L_ // 16)))
         for b in range(0, len(lens), 1 << 22):
-            xo[b:b + (1 << 22)] = pack(x[b:b + (1 << 22)], bool(a.mask))
+            xo[b:b + (1 << 22)] = pack(x[b:b + (1 << 22)], planes)
         xo.flush()
         np.save(d / "width.npy", np.int64(x.shape[1]))
         del xo, x
@@ -1299,7 +1320,7 @@ def main():
     t["read"] = now() - t0
     if a.mask:
         t0 = now()
-        t["masked residues"] = mask(x, lens, a.mask)
+        t["masked residues"], t["k-mer masked residues"] = mask(x, lens, a.mask, a.mask_kmers or 0)
         t["mask"] = now() - t0
     centre, t2 = run(x, lens, a, a.tasks)
     t.update(t2)
